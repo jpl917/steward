@@ -1,5 +1,6 @@
 """Deferred lighting, perspective UVs, bilinear sampling and shadow mapping on Ascend."""
 
+import mujoco as mj
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -130,7 +131,7 @@ def ambient(z):
 class Materials:
     def __init__(self, pages, texmap, palette, ids=None, mip=False, lights=None):
         self.lights = lights
-        self.fills = None
+        self.fills = self.suns = None
         self.shadow_share = self.light_gain = 1.0
         self.palette = palette
         # One lookup for the visible surface, sharing roughness, metallic and UV mode.
@@ -231,6 +232,10 @@ class Materials:
             # The same two surface channels carry MJCF specular and shininess here.
             rgb = self.lights(P, N, rays[1], base, rough, metal)
             return (rgb, z[:, 0] * 0.01, info[:, 7]) if self.indexed else (rgb, z[:, 0] * 0.01)
+        if self.suns is not None:
+            # The MuJoCo headlight follows the optical axis, not each pixel ray.
+            ray = rays[1]
+            V = (-0.5 * (ray[:, :, :1, :1] + ray[:, :, -1:, -1:])).expand_as(V)
         rough = rough.clamp(0.24, 0.95)
         vis, dist, fx, fy = visibility(P, cam, shadow, self.fills) if shadow is not None else (None,) * 4
         ao = ambient(z.clamp_max(1600.0))
@@ -251,6 +256,7 @@ class Materials:
             cam,
             self.sky,
             self.fills,
+            self.suns,
             z.shape[-1] ** 2,
             z.numel(),
             self.shadow_share,
@@ -261,11 +267,31 @@ class Materials:
         return rgb, z[:, 0] * 0.01
 
 
+def directional_rig(m, d):
+    """Fixed three-light rigs such as ALOHA have one shadow caster and two fills."""
+    if m.nmat or m.nlight != 3 or not m.light_active.all() or m.light_bodyid.any() or m.light_mode.any():
+        return None
+    directional = (
+        m.light_type == mj.mjtLightType.mjLIGHT_DIRECTIONAL.value
+        if hasattr(m, "light_type")
+        else m.light_directional
+    )
+    if not directional.all() or m.light_castshadow.sum() != 1:
+        return None
+    key = int(m.light_castshadow.argmax())
+    order = [key, *np.flatnonzero(m.light_castshadow == 0)]
+    head = m.vis.headlight
+    ambient = m.light_ambient.sum(0) + head.ambient * bool(head.active)
+    head_diffuse = head.diffuse * bool(head.active)
+    lights = np.c_[d.light_xdir[order] * [1, -1, -1], m.light_diffuse[order]]
+    return vec(np.r_[ambient, head_diffuse, lights.ravel(), head.specular * bool(head.active)])
+
+
 def lamp_cam(m, d, size):
     # A scene may provide a fixed key light instead of inferring it from a camera pair.
     key = next((i for i in range(m.nlight) if m.light(i).name == "ascend_key"), None)
     share = gain = 1.0
-    fills = None
+    fills = suns = None
     if key is not None:
         # The ambient part of the authored light is not occluded by the shadow map.
         direct = float(m.light_diffuse[key].sum())
@@ -300,15 +326,19 @@ def lamp_cam(m, d, size):
     else:
         # Free World cameras need a stable key even in models with no named cameras.
         target = m.stat.center * [-100, 100, 100]
-        f = d.light_xdir[0] * [-1, 1, 1] if m.nlight else np.array([0.5, 0.4, -1.0])
-        c = target - f * max(100, 65 * m.stat.extent)
+        suns = directional_rig(m, d)
+        idx = int(m.light_castshadow.argmax()) if suns is not None else 0
+        f = d.light_xdir[idx] * [-1, 1, 1] if m.nlight else np.array([0.5, 0.4, -1.0])
+        c = target - f * max(100, 65 * m.stat.extent) * (6 if suns is not None else 1)
     f /= np.linalg.norm(f)
     up = [0, 0, 1] if abs(f[2]) < 0.99999 else [0, 1, 0]
     r = np.cross(up, f)
     r /= np.linalg.norm(r)
     # Narrow the distant key's field to the worktop plus a 10 cm margin.
     focal = size * np.linalg.norm(c - target) / width if fills is not None else size * 0.50
-    return vec(np.r_[c, r, np.cross(f, r), f, focal][None]), share, gain, fills
+    if suns is not None:
+        focal *= 6  # Keep coverage as the distant light approaches parallel projection.
+    return vec(np.r_[c, r, np.cross(f, r), f, focal][None]), share, gain, fills, suns
 
 
 @triton.jit
@@ -393,6 +423,7 @@ def _brdf(
     CAM,
     SKY,
     FILLS,
+    SUNS,
     AREA: tl.constexpr,
     PIX: tl.constexpr,
     SHADOW_SHARE: tl.constexpr,
@@ -414,10 +445,11 @@ def _brdf(
     vx = tl.load(V + j)
     vy = tl.load(V + j + AREA)
     vz = tl.load(V + j + 2 * AREA)
-    if FILLS is not None:
+    if FILLS is not None or SUNS is not None:
         x = -tl.load(CAM + 9)
         y = -tl.load(CAM + 10)
         z = -tl.load(CAM + 11)
+    if FILLS is not None:
         bounce = tl.full((256,), 0.0, tl.float32)
         for offset in tl.static_range(0, 8, 4):
             dx = tl.load(FILLS + offset) - tl.load(P + j)
@@ -444,7 +476,7 @@ def _brdf(
     else:
         dist = tl.load(DIST + i)
         bias = 1.25 + dist * (2.85 / 256.0) * tl.sqrt(tl.maximum(0.0, 1.0 - nl * nl)) / tl.maximum(0.18, nl)
-        if FILLS is not None:
+        if FILLS is not None or SUNS is not None:
             bias = 0.38 + dist / tl.load(CAM + 12) * tl.sqrt(tl.maximum(0.0, 1.0 - nl * nl)) / tl.maximum(
                 0.18, nl
             )
@@ -469,6 +501,23 @@ def _brdf(
         v = tl.where(dist < 0.0, 1.0, v)
         if SHADOW_SHARE < 1.0 and FILLS is None:
             v = 1.0 - SHADOW_SHARE * (1.0 - v)
+    if SUNS is not None:
+        # Only the casting light is shadowed. MJCF diffuse colors modulate sRGB.
+        # MJCF's default specular strength and shininess for untextured geoms.
+        shine = nv * nv
+        for _ in tl.static_range(5):
+            shine = shine * shine
+        for ch in tl.static_range(3):
+            source = j + ch * AREA
+            light = tl.load(SUNS + ch) + tl.load(SUNS + 3 + ch) * nv
+            light += 0.5 * tl.load(SUNS + 24 + ch) * shine
+            for off in tl.static_range(6, 24, 6):
+                cosine = nx * tl.load(SUNS + off) + ny * tl.load(SUNS + off + 1) + nz * tl.load(SUNS + off + 2)
+                weight = v if off == 6 else 1.0
+                light += weight * tl.maximum(cosine, 0.0) * tl.load(SUNS + off + 3 + ch)
+            mapped = tl.load(BASE + source) * light * light
+            tl.store(OUT + source, tl.minimum(1.0, mapped))
+        return
     k = (r + 1.0) * (r + 1.0) * 0.125
     a2 = r * r * r * r
     d = 1.0 + (a2 - 1.0) * nh * nh

@@ -1,8 +1,6 @@
 import mujoco as mj
 import numpy as np
 
-from .strip import Scene, dev
-
 
 def mat(m, i):
     k = m.geom_matid[i]
@@ -60,35 +58,63 @@ def geometry(m, i):
 
 
 def primitive(m, i):
-    # Analytic MJCF primitives have no mesh faces to retain. Tessellate their surfaces.
-    kind = m.geom_type[i]
-    r, h, _ = m.geom_size[i]
+    # Compare integer values: MuJoCo 4 enums and NumPy scalars compare asymmetrically.
+    kind = mj.mjtGeom(int(m.geom_type[i]))
+    size = m.geom_size[i]
+    if kind == mj.mjtGeom.mjGEOM_PLANE:
+        # MuJoCo uses zero half-size for an unbounded axis. Bound only those axes
+        # for rasterization, keeping the local plane at z=0 (size[2] is grid spacing).
+        extent = np.where(size[:2] > 0, size[:2], 2 * m.stat.extent)
+        xy = np.array([[-1.0, -1], [1.0, -1], [1.0, 1], [-1.0, 1]])
+        p = np.column_stack((xy * extent, np.zeros(4)))
+        uv = (xy + 1) / 2
+        mid = m.geom_matid[i]
+        if mid >= 0:
+            if m.mat_texuniform[mid]:
+                uv = p[:, :2]
+            uv = uv * m.mat_texrepeat[mid]
+        return p, np.tile([0.0, 0.0, 1.0], (4, 1)), uv, np.array([[0, 1, 2], [0, 2, 3]])
+
+    # Sample a meridian and revolve it around local Z. Duplicate the UV seam.
+    r, h, _ = size
     if kind == mj.mjtGeom.mjGEOM_CYLINDER:
-        ring = [(0, -h), (r, -h), (r, h), (0, h)]
-    elif kind in (mj.mjtGeom.mjGEOM_SPHERE, mj.mjtGeom.mjGEOM_CAPSULE):
-        if kind == mj.mjtGeom.mjGEOM_SPHERE:
-            h = 0.0
-        ring = [
-            (r * np.cos(t), r * np.sin(t) + side * h)
-            for side in (-1, 1)
-            for t in np.linspace(min(0, side * np.pi / 2), max(0, side * np.pi / 2), 13)
-        ]
+        rho = np.array([0, r, r, 0])
+        z = np.array([-h, -h, h, h])
+        nr, nz = np.array([0, 1, 1, 0]), np.array([-1, 0, 0, 1])
+        scale = np.ones(3)
+    elif kind in (mj.mjtGeom.mjGEOM_SPHERE, mj.mjtGeom.mjGEOM_CAPSULE, mj.mjtGeom.mjGEOM_ELLIPSOID):
+        t = np.linspace(-np.pi / 2, np.pi / 2, 25)
+        scale = size if kind == mj.mjtGeom.mjGEOM_ELLIPSOID else np.full(3, r)
+        capsule = kind == mj.mjtGeom.mjGEOM_CAPSULE
+        if capsule:
+            t = np.insert(t, len(t) // 2, 0.0)
+        nr, nz = np.cos(t), np.sin(t)
+        rho, z = nr, nz
+        if capsule:
+            z = z + np.repeat([-h / r, h / r], len(t) // 2)
     else:
-        raise ValueError((i, kind))
-    p = []
-    n = []
-    uv = []
-    f = []
-    for j, (rho, z) in enumerate(ring):
-        for a in range(49):
-            theta = 2 * np.pi * a / 48
-            p.append([rho * np.cos(theta), rho * np.sin(theta), z])
-            n.append([np.cos(theta), np.sin(theta), 0])
-            uv.append([a / 48, j / (len(ring) - 1)])
-            if j and a:
-                k = j * 49 + a
-                f.extend([[k - 50, k - 49, k], [k - 50, k, k - 1]])
-    return map(np.asarray, (p, n, uv, f))
+        raise ValueError(f"Unsupported geom {i}: {kind}")
+
+    u = np.linspace(0, 1, 49)
+    a = 2 * np.pi * u
+
+    def revolve(radius, height):
+        return np.column_stack(
+            (
+                np.outer(radius, np.cos(a)).ravel(),
+                np.outer(radius, np.sin(a)).ravel(),
+                np.repeat(height, len(u)),
+            )
+        )
+
+    p = revolve(rho, z) * scale
+    n = revolve(nr, nz) / scale
+    n /= np.linalg.norm(n, axis=1, keepdims=True)
+    uv = np.stack(np.meshgrid(u, np.linspace(0, 1, len(z))), axis=-1).reshape(-1, 2)
+    k = np.arange(len(p)).reshape(len(z), len(u))[:-1, :-1].reshape(-1, 1, 1)
+    stride = len(u)
+    f = k + np.array([[0, 1, stride + 1], [0, stride + 1, stride]])
+    return p, n, uv, f.reshape(-1, 3)
 
 
 def caster(body, v, n, c, f):
@@ -110,6 +136,8 @@ def caster(body, v, n, c, f):
 
 
 def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True, tabletop=False):
+    from .strip import Scene, dev
+
     room_ids, arm_ids = [(0, -1)], [(0, -1)]
     textured = []
     robot = []

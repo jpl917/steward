@@ -1,7 +1,8 @@
 """Shared renderer selection and loading for benchmark robot ports.
 
-Controlled by ``STEWARD_BENCH_RENDERER`` (default ``"native"``):
+Controlled by ``STEWARD_BENCH_RENDERER``, falling back to the World Ascend backend or native:
   - ``native``: the benchmark environment's built-in renderer (official-comparable).
+  - ``ascend_render``: fused in-process Ascend renderer for MuJoCo ports.
   - ``npu_tex`` (alias ``t2``): textured clay NPU renderer (``steward_npu.renderer_tex.TexNpuRenderer``),
     in-process when MuJoCo >= 3 and importable (unless ``STEWARD_RENDER_SIDECAR=1`` or ``LB_SIDE_PY`` is set),
     otherwise isolated via ``render_sidecar.py --mode npu_tex``.
@@ -28,10 +29,11 @@ from typing import Any
 
 import numpy as np
 
-SUPPORTED_RENDERERS = "native, npu_tex (t2), tex_lit (t3, torch_lit), torch_render, or module.path:factory_fn"
+SUPPORTED_RENDERERS = "native, ascend_render, npu_tex (t2), tex_lit (t3, torch_lit), torch_render, or module.path:factory_fn"
 
 _ALIASES = {
     "native": ("native", "native"),
+    "ascend_render": ("ascend_render", "ascend_render"),
     "npu_tex": ("npu_tex", "npu_tex"),
     "t2": ("npu_tex", "npu_tex"),
     "tex_lit": ("tex_lit", "tex_lit"),
@@ -43,7 +45,9 @@ _ALIASES = {
 
 def parse_renderer(value: str | None = None) -> tuple[str, str]:
     """Parse ``STEWARD_BENCH_RENDERER`` into ``(kind, canonical_spec)``."""
-    raw = os.environ.get("STEWARD_BENCH_RENDERER", "native") if value is None else value
+    raw = os.environ.get("STEWARD_BENCH_RENDERER") if value is None else value
+    if raw is None and os.environ.get("STEWARD_RENDER_BACKEND") == "ascend_render":
+        raw = "ascend_render"
     spec = (raw or "").strip()
     if not spec:
         return ("native", "native")
@@ -455,6 +459,10 @@ def load_mujoco_renderer(port, *, hide_groups=(0,), hide_sites: bool = False):
         return None
     if kind == "plugin":
         return load_plugin(spec, port, hide_groups=hide_groups, hide_sites=hide_sites)
+    if kind == "ascend_render":
+        from ascend_render.renderer.world import AscendRenderer
+
+        return InProcessMjCameras(port, AscendRenderer, hide_groups=hide_groups, hide_sites=hide_sites)
     if kind == "npu_tex":
         force_sidecar = os.environ.get("STEWARD_RENDER_SIDECAR", "").strip() == "1"
         side_py_set = bool(os.environ.get("LB_SIDE_PY", "").strip()) and os.environ.get(

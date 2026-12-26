@@ -22,12 +22,19 @@ class _Overlay:
         return getattr(self._source, name)
 
 
+def benchmark_renderer(port):
+    """Factory for pinned benchmark adapters with the module:factory interface."""
+    return AscendRenderer
+
+
 class AscendRenderer(TexNpuRenderer):
     """Reuse World scene updates and the three output modes with one NPU graph."""
 
     def __init__(self, model, height, width):
+        card = os.environ.get("NPU_DEVICE", "")
+        if not card.isdecimal():
+            raise ValueError("NPU_DEVICE must name one physical NPU card index for ascend_render")
         super().__init__(model, height, width)
-        card = os.environ["NPU_DEVICE"]
         visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
         cards = [s.strip() for s in visible.split(",")] if visible else None
         if cards is not None and card not in cards:

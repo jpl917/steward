@@ -506,7 +506,16 @@ def episode_body(root, spec, entry):
     return body
 
 
-def _robodojo_npu_runtime(env):
+def _benchmark_renderer(name):
+    # Only these ports expose MuJoCo models to renderer_factory.
+    if name in {"aloha", "metaworld", "libero", "libero-plus", "libero-pro", "molmospaces", "vlabench", "robocasa"}:
+        requested = os.getenv("STEWARD_BENCH_RENDERER", os.getenv("STEWARD_RENDER_BACKEND", ""))
+        if requested.strip().lower() == "ascend_render":
+            return "ascend_render"
+    return "native"
+
+
+def _npu_runtime(env):
     """Preserve activated Ascend paths and card visibility. Registered paths take priority."""
     keys = ("ASCEND_RT_VISIBLE_DEVICES", "ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "ASCEND_OPP_PATH",
             "ASCEND_CUSTOM_OPP_PATH", "ASCEND_AICPU_PATH", "ASCEND_CACHE_PATH", "ASCEND_WORK_PATH",
@@ -538,7 +547,17 @@ def _command(root, spec, params, body, port, out, renderer, *, smoke=False):
     except (KeyError, IndexError, AttributeError) as exc:
         raise BenchmarkError(f"invalid manifest placeholder {exc}") from exc
     if body == "robodojo-arx-x5" and params.get("backend") == "isaac-npu":
-        _robodojo_npu_runtime(env)
+        _npu_runtime(env)
+    if renderer == "ascend_render":
+        _npu_runtime(env)
+        for key in ("NPU_DEVICE", "TASK_QUEUE_ENABLE"):
+            if key in os.environ:
+                env.setdefault(key, os.environ[key])
+        # Pinned adapter releases understand plugins but predate the short name.
+        env["STEWARD_BENCH_RENDERER"] = "ascend_render.renderer.world:benchmark_renderer"
+        src = Path(__file__).resolve().parents[2]
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (
+            env.get("PYTHONPATH"), str(src.parent), str(src / "npu/src"))))
     if body in _LIBERO_ROOMS.values() and not Path(env.get("STEWARD_PROFILE_PATH", "")).is_file():
         from steward.assets.generated import GENERATED_DIR
 
@@ -715,7 +734,7 @@ def run_scenario(args) -> int:
                 if missing := _missing(run_root, scenes[name]):
                     raise BenchmarkError(f"download incomplete for {name}: {', '.join(missing)}")
             out = Path(tempfile.mkdtemp(prefix=name + "-", dir=runs))
-            status = _run_one(args, run_root, scenes[name], out, row | {"mode": mode, "renderer": "native"})
+            status = _run_one(args, run_root, scenes[name], out, row | {"mode": mode, "renderer": _benchmark_renderer(name)})
             if status == 130:
                 return status
             failed += status != 0

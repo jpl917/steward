@@ -214,3 +214,48 @@ def test_rgbd_restores_the_camera_on_a_failed_pass(monkeypatch, backends, kitche
         assert sim.model.vis.map.znear == near
     finally:
         sim.stop()
+
+
+def test_ascend_benchmark_routing(monkeypatch, tmp_path):
+    from steward import benchmark
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks/robot_ports"))
+    import renderer_factory as factory
+
+    monkeypatch.setenv("STEWARD_RENDER_BACKEND", "ascend_render")
+    monkeypatch.delenv("STEWARD_BENCH_RENDERER", raising=False)
+    monkeypatch.setenv("NPU_DEVICE", "2")
+    assert factory.renderer_choice() == benchmark._benchmark_renderer("aloha") == "ascend_render"
+    assert benchmark._benchmark_renderer("calvin") == "native"
+    monkeypatch.setitem(sys.modules, "ascend_render.renderer.world", SimpleNamespace(AscendRenderer=Mock))
+    renderer = factory.load_mujoco_renderer(object(), hide_groups=())
+    assert renderer.renderer_cls is Mock
+    assert renderer.option.geomgroup[0]
+    _, env = benchmark._command(
+        tmp_path, {"python": "python", "port": ["port.py"]}, {}, "test", 8000, tmp_path, "ascend_render"
+    )
+    assert env["NPU_DEVICE"] == "2"
+    assert factory.parse_renderer(env["STEWARD_BENCH_RENDERER"])[0] == "plugin"
+    monkeypatch.setenv("STEWARD_BENCH_RENDERER", "native")
+    assert factory.is_native() and benchmark._benchmark_renderer("aloha") == "native"
+    assert factory.parse_renderer("t2")[0] == "npu_tex"
+
+
+def test_ascend_primitive_geometry(monkeypatch):
+    # Geometry construction is independent of the device kernels.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    from ascend_render.renderer.assets import primitive
+
+    for kind, size, expected in [
+        ("plane", "0 2 .1", [6, 2, 0]),
+        ("sphere", ".2", [.2, .2, .2]),
+        ("capsule", ".1 .3", [.1, .1, .4]),
+        ("ellipsoid", ".2 .3 .4", [.2, .3, .4]),
+    ]:
+        model = mujoco.MjModel.from_xml_string(
+            f'<mujoco><statistic extent="3"/><worldbody><geom type="{kind}" size="{size}"/></worldbody></mujoco>'
+        )
+        vertices, normals, uv, faces = primitive(model, 0)
+        np.testing.assert_allclose(np.max(np.abs(vertices), axis=0), expected)
+        np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1)
+        assert np.isfinite(uv).all() and 0 <= faces.min() <= faces.max() < len(vertices)

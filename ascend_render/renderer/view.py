@@ -27,7 +27,9 @@ class View:
         self.mat = Materials(
             pages, slots, palette, ids, mip=self.fusion, lights=TableLights(self.m) if table else None
         )
-        self.lamp, self.mat.shadow_share, self.mat.light_gain, self.mat.fills = lamp_cam(self.m, w.data, 256)
+        self.lamp, self.mat.shadow_share, self.mat.light_gain, self.mat.fills, self.mat.suns = lamp_cam(
+            self.m, w.data, 256
+        )
         if self.fusion:
             from .layers import Layers
 

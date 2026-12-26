@@ -40,6 +40,10 @@ bash ascend_render/run_t2.sh ../steward/scripts/render_world_gallery.py phase0-k
 
 `run_t2.sh` 会切换到 `ascend_render/`，保留显式指定的后端。未指定时仍使用 `npu_tex`。直接启动 Steward 时，请把仓库根目录、`steward/src` 和 `steward/npu/src` 加入 `PYTHONPATH`，并先加载 T2 算子环境。
 
+仓库内使用共享 MuJoCo 端口的基准也识别上述开关。直接启动端口时可单独设置 `STEWARD_BENCH_RENDERER=ascend_render`，显式设置 `native` 可保留原生渲染。Steward 基准启动器对 ALOHA、MetaWorld、LIBERO 及两个变体、MolmoSpaces、VLABench 和 RoboCasa 通过插件接口兼容旧版适配包。端口进程需要能导入本仓库、`steward_npu`、MuJoCo、torch_npu 和 Triton。设置该开关不会将 PyBullet 或 SAPIEN 转换成 MuJoCo，也不改变任务自身的版本依赖。
+
+支持球体、胶囊体、椭球体和地面。平面为零的半轴按场景 `stat.extent` 的两倍展开，超出范围的远景会截断。对于 ALOHA 一类无材质、固定三平行光且只有一盏投影的模型，按模型灯光和相机头灯着色，使用远距离投影近似平行光阴影。
+
 World 的自由相机和具名相机按请求尺寸输出 RGB、米制深度和实例 ID。每次 `update_scene` 后首次读取会在当前进程的指定卡上执行融合渲染，后续读取复用同一帧。支持方形像素的透视相机。切换视场角或可见几何时会重新录制计算图。批量三路采集仍使用下方的 `Cameras` 接口。
 
 ## 相机接口
