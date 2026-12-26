@@ -58,7 +58,39 @@ class AscendRenderer(TexNpuRenderer):
         data = _Overlay(
             d, cam_xpos=np.vstack((d.cam_xpos, pose[:3, 3])), cam_xmat=np.vstack((d.cam_xmat, axes.ravel()))
         )
-        key = dynamic_signature(m, self._option), size, fovy, near
+        # The common cache signature omits shading-only edits, e.g. domain randomization.
+        head = m.vis.headlight
+        appearance = tuple(
+            a.tobytes()
+            for a in (
+                m.mat_specular,
+                m.mat_shininess,
+                m.mat_emission,
+                m.mat_reflectance,
+                m.mat_roughness,
+                m.mat_metallic,
+                m.mat_texid,
+                m.mat_texrepeat,
+                m.mat_texuniform,
+                m.light_type if hasattr(m, "light_type") else m.light_directional,
+                m.light_mode,
+                m.light_bodyid,
+                m.light_active,
+                m.light_castshadow,
+                m.light_diffuse,
+                m.light_ambient,
+                m.light_specular,
+                m.light_pos,
+                m.light_dir,
+                m.light_cutoff,
+                m.light_exponent,
+                m.light_attenuation,
+                head.ambient,
+                head.diffuse,
+                head.specular,
+            )
+        )
+        key = dynamic_signature(m, self._option), size, fovy, near, head.active, appearance
         with torch.npu.device(self._device):
             if self._view is None or key != self._key:
                 self._release()
@@ -81,7 +113,9 @@ class AscendRenderer(TexNpuRenderer):
                 view.finish(False)
                 rgb, depth, ids = (a[0, y : y + self.height, x : x + self.width] for a in view.output)
                 valid = (depth > 0) & (depth < far)
-                rgb = torch.where(valid[..., None], rgb, 0)
+                # Misses have zero depth. Preserve sky RGB without inventing a hit.
+                visible = depth < far if view.skybox.faces is not None else valid
+                rgb = torch.where(visible[..., None], rgb, 0)
                 depth = torch.where(valid, depth, far)
                 ids = torch.where(valid[..., None], ids, -1)
                 return rgb.cpu().numpy(), depth.cpu().numpy(), ids.cpu().numpy()

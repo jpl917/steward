@@ -5,8 +5,8 @@ import torch
 import torch.nn.functional as F
 
 from .assets import build
-from .libero import TableLights, tabletop
-from .materials import Materials, lamp_cam, to_world, unit
+from .lighting import Skybox, unit
+from .materials import Materials, lamp_cam, to_world
 from .resolve import History, resolve
 from .strip import Renderer, camera, dev, pose
 
@@ -18,18 +18,16 @@ class View:
         self.m, self.cams, self.ss = w.model, cams, ss
         self.body_ids = segmentation == "body"
         self.fusion = backend == "t2"
-        table = self.fusion and tabletop(self.m)
-        shadows = shadows and not table
+        self.skybox = Skybox(self.m)
+        self.lamp, share, gain, fills, suns, lights = lamp_cam(self.m, w.data, 256, authored=self.fusion)
+        shadows = shadows and (lights is None or lights.key is not None)
         lookup = {} if self.fusion else None
-        self.robot, self.room, palette, pages, slots, self.casters, fixed, ids = build(
-            self.m, segmentation, self.fusion, lookup, shadows=shadows, tabletop=table
+        self.robot, self.room, pages, room, arm, self.casters, fixed = build(
+            self.m, segmentation, self.fusion, lookup, shadows=shadows, authored=lights is not None
         )
-        self.mat = Materials(
-            pages, slots, palette, ids, mip=self.fusion, lights=TableLights(self.m) if table else None
-        )
-        self.lamp, self.mat.shadow_share, self.mat.light_gain, self.mat.fills, self.mat.suns = lamp_cam(
-            self.m, w.data, 256
-        )
+        self.mat = Materials(pages, room, arm, segmentation, mip=self.fusion, lights=lights)
+        self.mat.shadow_share, self.mat.light_gain, self.mat.fills, self.mat.suns = share, gain, fills, suns
+        self.moving_lights = lights is not None and lights.moving
         if self.fusion:
             from .layers import Layers
 
@@ -94,6 +92,8 @@ class View:
     def _inputs(self, d):
         cam = camera(self.m, d, self.cams, self.render.size)
         extra = (pose(d, self.casters),) if self.casters else ()
+        if self.moving_lights:
+            extra += (self.mat.lights.poses(d),)
         if self.sites:
             extra += self.sites.inputs(self.m, d)
         if self.fusion:
@@ -109,7 +109,7 @@ class View:
             rgb, depth, label = self.layers.overlay(
                 torch.zeros_like(ray), depth, [depth] if self.mat.indexed else [], self.device_inputs[1]
             )
-            return self._resolve(rgb, depth, label, cam)
+            return self._resolve(rgb, depth, label, cam, ray)
         shading_normal = None
         if self.fusion:
             fg, room, local, shading_normal, reflectivity = self.render.draw(self.device_inputs[1], eye, ray)
@@ -128,7 +128,8 @@ class View:
             casters = self.device_inputs[2 if self.fusion else 3]
             moving = self.light.draw(self.casters, casters, self.lamp, div=5)[0, ..., 3]
             shadow = torch.minimum(moving, shadow) if shadow is not None else moving
-        rgb, depth, *label = self.mat.shade(fg, room, rays, self.lamp[0], shadow, shading_normal)
+        poses = self.device_inputs[2 + int(bool(self.casters))] if self.moving_lights else None
+        rgb, depth, *label = self.mat.shade(fg, room, rays, self.lamp[0], shadow, shading_normal, poses)
         if self.fusion:
             rgb = self.layers.reflect(rgb, depth, self.device_inputs[1], eye, ray, reflectivity)
             # Temporal history follows the opaque surface, even behind moving glass.
@@ -139,9 +140,9 @@ class View:
                     else resolve(rgb)
                 )
             rgb, depth, label = self.layers.overlay(rgb, depth, label, self.device_inputs[1])
-        return self._resolve(rgb, depth, label, cam)
+        return self._resolve(rgb, depth, label, cam, ray)
 
-    def _resolve(self, rgb, depth, label, cam):
+    def _resolve(self, rgb, depth, label, cam, ray):
         if self.sites:
             rgb, depth, label = self.sites.overlay(rgb, depth, label, cam, *self.device_inputs[-2:])
         if self.ss > 1:
@@ -155,11 +156,15 @@ class View:
                 depth = depth.squeeze(-1)
             else:
                 depth = -F.max_pool2d(-depth[:, None], self.ss, self.ss)[:, 0]
-        return self._outputs(rgb, depth, label)
+        return self._outputs(rgb, depth, label, ray)
 
-    def _outputs(self, rgb, depth, label):
+    def _outputs(self, rgb, depth, label, ray):
         rgb = (rgb.sqrt().permute(0, 2, 3, 1) * 255).round().byte().contiguous()
         valid = depth < 1.0e6
+        if self.skybox.faces is not None:
+            if self.ss > 1:
+                ray = F.avg_pool2d(ray, self.ss, self.ss)
+            rgb = self.skybox(ray, rgb, valid)
         result = rgb, torch.where(valid, depth, 0.0).contiguous()
         if not label:
             return result

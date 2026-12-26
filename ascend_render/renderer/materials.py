@@ -7,20 +7,9 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from .lighting import SceneLights, dot, unit, vec
 from .strip import dev
 from .texture import Pyramid
-
-
-def dot(a, b):
-    return (a * b).sum(1, True)
-
-
-def unit(x):
-    return x * torch.rsqrt(dot(x, x).clamp_min(1e-14))
-
-
-def vec(x):
-    return dev(np.float32(x))
 
 
 def to_world(cam, s):
@@ -129,33 +118,16 @@ def ambient(z):
 
 
 class Materials:
-    def __init__(self, pages, texmap, palette, ids=None, mip=False, lights=None):
+    def __init__(self, pages, room, arm, indexed=False, mip=False, lights=None):
         self.lights = lights
         self.fills = self.suns = None
         self.shadow_share = self.light_gain = 1.0
-        self.palette = palette
-        # One lookup for the visible surface, sharing roughness, metallic and UV mode.
-        room = vec(texmap)
-        self.pages = len(room)
-        if lights is not None:
-            arm = torch.cat(
-                (torch.full_like(palette[:, :2], 0.5), torch.zeros_like(palette[:, :1]), palette.square()), 1
-            )
-        else:
-            rough = torch.where(palette[:, :1] > 0.75, 0.31, 0.43)
-            arm = torch.cat((rough, torch.zeros_like(palette[:, 1:]), palette.square() * 0.82), 1)
-        self.params = torch.cat((F.pad(room, (0, 3)), arm))
-        self.arm_count = len(palette)
-        self.indexed = ids is not None
-        if self.indexed:
-            room_ids, arm_ids = ids
-            table = np.int32(room_ids + arm_ids)
-            indices = table[:, 0].copy()
-            indices[len(room_ids) :] += self.pages
-            meta = np.float32(table)
-            meta[len(room_ids) :, 0] = 0
-            self.params = torch.cat([self.params.index_select(0, dev(indices)), vec(meta)], 1)
-            self.pages, self.arm_count = len(room_ids), len(arm_ids)
+        self.room_count, self.arm_count = len(room), len(arm)
+        self.indexed = indexed
+        self.params = vec(room + arm)
+        self.textured = bool(pages)
+        if not self.textured:
+            return
         self.pyramid = None
         if mip:
             self.pyramid = Pyramid(pages, bias=0.0) if lights else Pyramid(pages)
@@ -199,13 +171,13 @@ class Materials:
         )
         return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy
 
-    def shade(self, fg, room, rays, cam, shadow, shading_normal=None):
+    def shade(self, fg, room, rays, cam, shadow, shading_normal=None, poses=None):
         hit = fg[:, 3:] < room[:, 3:]
         z = torch.minimum(fg[:, 3:], room[:, 3:])
         P, V = points(rays, z)
-        page = room[:, 2].round().clamp(0, self.pages - 1)
+        page = room[:, 2].round().clamp(0, self.room_count - 1)
         slot = (fg[:, 0] * 0.25).round().clamp(0, self.arm_count - 1)
-        surface = torch.where(hit[:, 0], slot + self.pages, page)
+        surface = torch.where(hit[:, 0], slot + self.room_count, page)
         info = (
             self.params.index_select(0, surface.int().flatten())
             .view(*page.shape, -1)
@@ -213,15 +185,16 @@ class Materials:
             .contiguous()
         )
         rough, metal, kind, color = info[:, :6].split((1, 1, 1, 3), 1)
-        if self.indexed:
+        base = color
+        if self.textured:
             page = info[:, 6]
-        top = kind[:, 0] == 1
-        wall = kind[:, 0] == 2
-        u = torch.where(top | wall, P[:, 1] * 0.014, room[:, 0])
-        v = torch.where(top, -P[:, 0] * 0.014, room[:, 1])
-        v = torch.where(wall, -P[:, 2] * 0.014, v)
-        tex = self.sample(page, u, v).square()
-        base = torch.where(hit, color, tex)
+            top = kind[:, 0] == 1
+            wall = kind[:, 0] == 2
+            u = torch.where(top | wall, P[:, 1] * 0.014, room[:, 0])
+            v = torch.where(top, -P[:, 0] * 0.014, room[:, 1])
+            v = torch.where(wall, -P[:, 2] * 0.014, v)
+            tex = self.sample(page, u, v).square()
+            base = torch.where(page[:, None] > 0, color * tex, color)
 
         N = (
             normal(P, fg, room, V, slot)
@@ -229,8 +202,13 @@ class Materials:
             else unit(torch.where(dot(shading_normal, V) < 0, -shading_normal, shading_normal))
         )
         if self.lights is not None:
-            # The same two surface channels carry MJCF specular and shininess here.
-            rgb = self.lights(P, N, rays[1], base, rough, metal)
+            mask = None
+            if shadow is not None:
+                mask = torch.empty_like(z, memory_format=torch.contiguous_format)
+                _mask[(z.numel() // 256,)](
+                    N.contiguous(), cam, *visibility(P, cam, shadow, None), mask, z.shape[-1] ** 2, z.numel()
+                )
+            rgb = self.lights(P, N, rays[1], base, info, mask, poses)
             return (rgb, z[:, 0] * 0.01, info[:, 7]) if self.indexed else (rgb, z[:, 0] * 0.01)
         if self.suns is not None:
             # The MuJoCo headlight follows the optical axis, not each pixel ray.
@@ -262,6 +240,7 @@ class Materials:
             self.shadow_share,
             self.light_gain,
         )
+        rgb = (rgb + base * info[:, 8:9]).clamp_max(1)
         if self.indexed:
             return rgb, z[:, 0] * 0.01, info[:, 7]
         return rgb, z[:, 0] * 0.01
@@ -287,12 +266,36 @@ def directional_rig(m, d):
     return vec(np.r_[ambient, head_diffuse, lights.ravel(), head.specular * bool(head.active)])
 
 
-def lamp_cam(m, d, size):
+def lamp_cam(m, d, size, *, authored=False):
     # A scene may provide a fixed key light instead of inferring it from a camera pair.
-    key = next((i for i in range(m.nlight) if m.light(i).name == "ascend_key"), None)
+    key = next((i for i in range(m.nlight) if m.light_active[i] and m.light(i).name == "ascend_key"), None)
     share = gain = 1.0
     fills = suns = None
-    if key is not None:
+    lights = None
+    distant = False
+    head = m.vis.headlight
+    default_head = (
+        head.active
+        and np.allclose(head.ambient, 0.1)
+        and np.allclose(head.diffuse, 0.4)
+        and np.allclose(head.specular, 0.5)
+    )
+    if key is None:
+        suns = directional_rig(m, d)
+        if authored and suns is None and (m.nlight or not default_head):
+            lights = SceneLights(m, d)
+    if lights is not None:
+        idx = lights.key
+        f = d.light_xdir[idx] * [-1, 1, 1] if idx is not None else np.array([0.0, 0.0, -1.0])
+        types = m.light_type if hasattr(m, "light_type") else m.light_directional
+        distant = idx is not None and types[idx] == int(mj.mjtLightType.mjLIGHT_DIRECTIONAL)
+        if distant:
+            c = m.stat.center * [-100, 100, 100] - f * max(100, 65 * m.stat.extent) * 6
+        elif idx is not None:
+            c = d.light_xpos[idx] * [-100, 100, 100]
+        else:
+            c = np.zeros(3)
+    elif key is not None:
         # The ambient part of the authored light is not occluded by the shadow map.
         direct = float(m.light_diffuse[key].sum())
         fill = float(m.light_ambient[key].sum())
@@ -300,8 +303,8 @@ def lamp_cam(m, d, size):
         share = direct / max(direct + fill, 1e-8)
         # Only explicitly paired, fixed fill lights and a horizontal, world-aligned
         # worktop opt in. Pack two (xyz, gain) lights, top center and half-extents in cm.
-        lights = {m.light(i).name: i for i in range(m.nlight)}
-        pair = [lights.get("ascend_fill_" + s) for s in ("left", "right")]
+        named = {m.light(i).name: i for i in range(m.nlight) if m.light_active[i]}
+        pair = [named.get("ascend_fill_" + s) for s in ("left", "right")]
         table = next((g for g in range(m.ngeom) if m.geom(g).name == "ascend_worktop"), None)
         if None not in pair and table is not None:
             target = d.geom_xpos[table] * [-100, 100, 100]
@@ -313,7 +316,9 @@ def lamp_cam(m, d, size):
             )
         c = d.light_xpos[key] * [-100, 100, 100]
         f = d.light_xdir[key] * [-1, 1, 1]
-    elif {"robot0_agentview_left", "robot0_agentview_right"} <= {m.camera(i).name for i in range(m.ncam)}:
+    elif suns is None and {"robot0_agentview_left", "robot0_agentview_right"} <= {
+        m.camera(i).name for i in range(m.ncam)
+    }:
         ids = [m.camera("robot0_agentview_" + side).id for side in ("left", "right")]
         eyes = d.cam_xpos[ids] * [-100, 100, 100]
         side = eyes[1] - eyes[0]
@@ -326,7 +331,6 @@ def lamp_cam(m, d, size):
     else:
         # Free World cameras need a stable key even in models with no named cameras.
         target = m.stat.center * [-100, 100, 100]
-        suns = directional_rig(m, d)
         idx = int(m.light_castshadow.argmax()) if suns is not None else 0
         f = d.light_xdir[idx] * [-1, 1, 1] if m.nlight else np.array([0.5, 0.4, -1.0])
         c = target - f * max(100, 65 * m.stat.extent) * (6 if suns is not None else 1)
@@ -336,9 +340,9 @@ def lamp_cam(m, d, size):
     r /= np.linalg.norm(r)
     # Narrow the distant key's field to the worktop plus a 10 cm margin.
     focal = size * np.linalg.norm(c - target) / width if fills is not None else size * 0.50
-    if suns is not None:
+    if distant or suns is not None:
         focal *= 6  # Keep coverage as the distant light approaches parallel projection.
-    return vec(np.r_[c, r, np.cross(f, r), f, focal][None]), share, gain, fills, suns
+    return vec(np.r_[c, r, np.cross(f, r), f, focal][None]), share, gain, fills, suns, lights
 
 
 @triton.jit
@@ -404,6 +408,47 @@ def visibility(P, cam, z, fills):
     pcf = torch.stack([pad[y : y + z.shape[0], x : x + s] for y in range(3) for x in range(3)], -1)
     hits = pcf.view(-1, 9).index_select(0, idx).T.contiguous()
     return hits, dist, fx, fy
+
+
+@triton.jit
+def _pcf(i, nl, CAM, VIS, DIST, FX, FY, FILLS, NARROW: tl.constexpr, PIX: tl.constexpr):
+    dist = tl.load(DIST + i)
+    bias = 1.25 + dist * (2.85 / 256.0) * tl.sqrt(tl.maximum(0.0, 1.0 - nl * nl)) / tl.maximum(0.18, nl)
+    if FILLS is not None or NARROW:
+        bias = 0.38 + dist / tl.load(CAM + 12) * tl.sqrt(tl.maximum(0.0, 1.0 - nl * nl)) / tl.maximum(
+            0.18, nl
+        )
+    v = tl.full((256,), 0.0, tl.float32)
+    fx = tl.load(FX + i)
+    fy = tl.load(FY + i)
+    # Separable quadratic B-spline weights give continuous values and first derivatives.
+    left = 0.5 * (1.0 - fx) * (1.0 - fx)
+    right = 0.5 * fx * fx
+    top = 0.5 * (1.0 - fy) * (1.0 - fy)
+    bottom = 0.5 * fy * fy
+    for tap in tl.static_range(9):
+        wx = left if tap % 3 == 0 else right if tap % 3 == 2 else 1.0 - left - right
+        wy = top if tap // 3 == 0 else bottom if tap // 3 == 2 else 1.0 - top - bottom
+        sample = tl.load(VIS + tap * PIX + i)
+        delta = sample - dist + bias
+        q = tl.minimum(1.0, tl.maximum(0.0, delta * 0.55 + 0.5))
+        weight = q * q * (3.0 - 2.0 * q)
+        if FILLS is not None:
+            weight = tl.where(dist == 0.0, sample, weight)
+        v += weight * wx * wy
+    v = tl.where(dist < 0.0, 1.0, v)
+    return v
+
+
+@triton.jit
+def _mask(N, CAM, VIS, DIST, FX, FY, OUT, AREA: tl.constexpr, PIX: tl.constexpr):
+    i = tl.program_id(0) * 256 + tl.arange(0, 256)
+    j = i + ((tl.program_id(0) * 256) // AREA) * (2 * AREA)
+    nl = tl.full((256,), 0.0, tl.float32)
+    for ch in tl.static_range(3):
+        nl -= tl.load(N + j + ch * AREA) * tl.load(CAM + 9 + ch)
+    v = _pcf(i, tl.maximum(0.0, nl), CAM, VIS, DIST, FX, FY, None, True, PIX)
+    tl.store(OUT + i, v)
 
 
 @triton.jit
@@ -474,31 +519,7 @@ def _brdf(
     if VIS is None:
         v = 1.0
     else:
-        dist = tl.load(DIST + i)
-        bias = 1.25 + dist * (2.85 / 256.0) * tl.sqrt(tl.maximum(0.0, 1.0 - nl * nl)) / tl.maximum(0.18, nl)
-        if FILLS is not None or SUNS is not None:
-            bias = 0.38 + dist / tl.load(CAM + 12) * tl.sqrt(tl.maximum(0.0, 1.0 - nl * nl)) / tl.maximum(
-                0.18, nl
-            )
-        v = tl.full((256,), 0.0, tl.float32)
-        fx = tl.load(FX + i)
-        fy = tl.load(FY + i)
-        # Separable quadratic B-spline weights give continuous values and first derivatives.
-        left = 0.5 * (1.0 - fx) * (1.0 - fx)
-        right = 0.5 * fx * fx
-        top = 0.5 * (1.0 - fy) * (1.0 - fy)
-        bottom = 0.5 * fy * fy
-        for tap in tl.static_range(9):
-            wx = left if tap % 3 == 0 else right if tap % 3 == 2 else 1.0 - left - right
-            wy = top if tap // 3 == 0 else bottom if tap // 3 == 2 else 1.0 - top - bottom
-            sample = tl.load(VIS + tap * PIX + i)
-            delta = sample - dist + bias
-            q = tl.minimum(1.0, tl.maximum(0.0, delta * 0.55 + 0.5))
-            weight = q * q * (3.0 - 2.0 * q)
-            if FILLS is not None:
-                weight = tl.where(dist == 0.0, sample, weight)
-            v += weight * wx * wy
-        v = tl.where(dist < 0.0, 1.0, v)
+        v = _pcf(i, nl, CAM, VIS, DIST, FX, FY, FILLS, SUNS is not None, PIX)
         if SHADOW_SHARE < 1.0 and FILLS is None:
             v = 1.0 - SHADOW_SHARE * (1.0 - v)
     if SUNS is not None:
@@ -512,7 +533,9 @@ def _brdf(
             light = tl.load(SUNS + ch) + tl.load(SUNS + 3 + ch) * nv
             light += 0.5 * tl.load(SUNS + 24 + ch) * shine
             for off in tl.static_range(6, 24, 6):
-                cosine = nx * tl.load(SUNS + off) + ny * tl.load(SUNS + off + 1) + nz * tl.load(SUNS + off + 2)
+                cosine = (
+                    nx * tl.load(SUNS + off) + ny * tl.load(SUNS + off + 1) + nz * tl.load(SUNS + off + 2)
+                )
                 weight = v if off == 6 else 1.0
                 light += weight * tl.maximum(cosine, 0.0) * tl.load(SUNS + off + 3 + ch)
             mapped = tl.load(BASE + source) * light * light

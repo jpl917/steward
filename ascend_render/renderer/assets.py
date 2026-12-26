@@ -135,16 +135,72 @@ def caster(body, v, n, c, f):
     return body, v, np.zeros_like(v), attr, f
 
 
-def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True, tabletop=False):
-    from .strip import Scene, dev
+def texture_id(m, mid):
+    if mid < 0:
+        return -1
+    for role in (mj.mjtTextureRole.mjTEXROLE_RGB, mj.mjtTextureRole.mjTEXROLE_RGBA):
+        tid = int(m.mat_texid[mid, int(role)])
+        if tid >= 0:
+            return tid
+    return -1
 
-    room_ids, arm_ids = [(0, -1)], [(0, -1)]
-    textured = []
-    robot = []
-    texmap = {}
-    surfaces = {}
-    pages = []
-    params = [(0.6, 0.0, 0.0)]
+
+def pixels(m, tid):
+    h, w, ch = map(int, (m.tex_height[tid], m.tex_width[tid], m.tex_nchannel[tid]))
+    start = int(m.tex_adr[tid])
+    data = m.tex_data[start : start + h * w * ch].reshape(h, w, ch)
+    return data[:, :, :3].copy() if ch >= 3 else np.repeat(data[:, :, :1], 3, -1)
+
+
+def surface(m, i, mid, tid, page, ident, authored, robot):
+    # Material slots and texture pages have different lifetimes. Never merge two
+    # surfaces merely because they sample the same image or share an RGB value.
+    rgb = mat(m, i)[:3].clip(0, 1) ** 2
+    spec, shine, emission, rough, metal = 0.5, 0.5, 0.0, -1.0, -1.0
+    name = ""
+    if mid >= 0:
+        spec, shine, emission = m.mat_specular[mid], m.mat_shininess[mid], m.mat_emission[mid]
+        rough, metal = m.mat_roughness[mid], m.mat_metallic[mid]
+        name = m.material(mid).name.lower()
+    if authored:
+        power = 128 * shine
+        if rough >= 0 or metal >= 0:
+            # Match a Phong highlight to the width of the authored roughness lobe.
+            r = max(0.1, float(rough)) if rough >= 0 else 0.6
+            power = np.clip(2 / r**4 - 2, 1, 1024)
+            spec = 0.04 + 0.96 * max(0.0, metal)
+        return (spec, power, 0, *rgb, page, ident, emission, 1 - max(0.0, metal))
+
+    # Older imports use -1 for missing PBR factors. Zero and one are valid.
+    texture = m.texture(tid).name.lower() if tid >= 0 else name
+    metallic = any(
+        word in name or word in texture for word in ("metal", "steel", "chrome", "handle", "faucet")
+    )
+    stone = texture.startswith("counter/")
+    tile = texture.startswith("wall_") and "backing" not in texture
+    if rough < 0:
+        if robot:
+            rough = 0.31 if rgb[0] > 0.75**2 else 0.43
+        elif metallic:
+            rough = 0.28
+        elif stone or tile:
+            rough = 0.33 if stone else 0.47
+        else:
+            rough = 0.42 if "cabinet" in texture else 0.61
+    if metal < 0:
+        metal = 0.86 if metallic else 0.0
+    if robot:
+        rgb *= 0.82
+    return (rough, metal, 1 if stone else 2 if tile else 0, *rgb, page, ident, emission, 1)
+
+
+def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True, authored=False):
+    from .strip import Scene
+
+    empty = (0.6, 0.0, 0, 0, 0, 0, 0, -1, 0, 1)
+    room_slots, arm_slots = [empty], [empty]
+    textured, robot = [], []
+    pages, texmap = [], {}
     original = 0
     for i in visible(m):
         g = geometry(m, i)
@@ -160,68 +216,25 @@ def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True, tabletop
         v = (v @ rot.T + m.geom_pos[i]) * [-100, 100, 100]
         n = (n @ rot.T) * [-1, 1, 1]
         ident = body if indexed == "body" else i
-        is_arm = arm(m, i)
+        mid = m.geom_matid[i]
+        tid = texture_id(m, mid)
+        if tid >= 0 and tid not in texmap:
+            pages.append(pixels(m, tid))
+            texmap[tid] = len(pages)
+        is_arm = arm(m, i) and tid < 0
+        slots = arm_slots if is_arm else room_slots
+        slots.append(surface(m, i, mid, tid, texmap.get(tid, 0), ident, authored, is_arm))
+        slot = len(slots) - 1
         if is_arm:
-            key = tuple(mat(m, i)[:3])
-            if key not in surfaces:
-                surfaces[key] = len(surfaces) + 1
-            arm_ids.append((surfaces[key], ident))
-            c = np.tile([0, 0, 0, len(arm_ids) - 1 if indexed else surfaces[key]], (len(v), 1))
+            c = np.tile([0, 0, 0, slot], (len(v), 1))
             robot.append((body, v, n, c, f))
         else:
-            mid = m.geom_matid[i]
-            tid = int(m.mat_texid[mid, 1]) if mid >= 0 else -1
-            key = tid if tid >= 0 else tuple(mat(m, i)[:3])
-            if tabletop:
-                # One texture can be shared by materials with different highlights.
-                spec, shine = (m.mat_specular[mid], m.mat_shininess[mid]) if mid >= 0 else (0.5, 0.5)
-                key = (key, spec, shine)
-            if key not in texmap:
-                texmap[key] = len(texmap) + 1
-                if tid >= 0:
-                    h, w, ch = m.tex_height[tid], m.tex_width[tid], m.tex_nchannel[tid]
-                    adr = m.tex_adr[tid]
-                    pixels = m.tex_data[adr : adr + h * w * ch].reshape(h, w, ch)[:, :, :3].copy()
-                    if pixels.shape[-1] == 1:
-                        pixels = np.repeat(pixels, 3, -1)
-                else:
-                    pixels = np.array([[mat(m, i)[:3] * 255]], np.uint8)
-                pages.append(pixels)
-                if tabletop:
-                    params.append((spec, shine, 0.0))
-                else:
-                    name = (
-                        m.texture(tid).name.lower()
-                        if tid >= 0
-                        else (m.material(mid).name.lower() if mid >= 0 else "")
-                    )
-                    # MuJoCo imports often omit the PBR channels. Use surface-family defaults.
-                    metal = any(word in name for word in ("metal", "steel", "chrome", "handle", "faucet"))
-                    stone = name.startswith("counter/")
-                    tile = name.startswith("wall_") and "backing" not in name
-                    rough = (
-                        0.28
-                        if metal
-                        else 0.33
-                        if stone
-                        else 0.47
-                        if tile
-                        else 0.42
-                        if "cabinet" in name
-                        else 0.61
-                    )
-                    if mid >= 0 and 0 < m.mat_roughness[mid] < 1:
-                        rough = m.mat_roughness[mid]
-                    metallic = max(float(m.mat_metallic[mid]) if mid >= 0 else 0.0, 0.86 if metal else 0.0)
-                    params.append((rough, metallic, 1.0 if stone else 2.0 if tile else 0.0))
             if m.geom_type[i] == mj.mjtGeom.mjGEOM_BOX and mid >= 0:
-                if tabletop:
+                if authored:
                     uv[:, 1] = 1 - uv[:, 1]
                 uv = uv * m.mat_texrepeat[mid]
-            room_ids.append((texmap[key], ident))
-            c = np.column_stack(
-                [uv, np.full(len(v), len(room_ids) - 1 if indexed else texmap[key]), np.full(len(v), -1.0)]
-            )
+            room = np.full(len(v), slot)
+            c = np.column_stack([uv, room, np.full(len(v), -1.0)])
             textured.append((body, v, n, c, f))
         if lookup is not None:
             lookup[id(robot[-1] if is_arm else textured[-1])] = i
@@ -240,10 +253,9 @@ def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True, tabletop
     return (
         robot if fusion else Scene(robot),
         textured if fusion else Scene(textured),
-        dev(np.float32([(0, 0, 0), *surfaces.keys()])),
         pages,
-        params,
+        room_slots,
+        arm_slots,
         Scene(moving) if moving else None,
         Scene(fixed) if fixed else None,
-        (room_ids, arm_ids) if indexed else None,
     )

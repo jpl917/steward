@@ -109,9 +109,14 @@ run_render benchmark.py --backend t2 --ss 1 --sites --segmentation --host --pipe
 | LIBERO-Spatial · 黑碗放盘 demo_0 | 128×128，HDF5 中的 agentview_rgb 与 eye_in_hand_rgb | 两路记录视角，另加模型中的 sideview |
 | RoboTwin 2.0 · 方块排序 episode0 | 320×240，HDF5 中的四路 RGB | 头部、左腕、右腕，未用前视 |
 
-### LIBERO 桌面场景
+### 场景材质和灯光
 
-`backend="t2"` 会识别带 `canonical_agentview`、桌面、后墙、夹爪及两盏固定无投影聚光灯的 LIBERO 场景。该路径使用 MJCF 头灯、聚光锥、材质高光和原始纹理方向，并按像素覆盖范围选择纹理层级。两盏灯均声明 `castshadow="false"` 时尊重原场景，不额外合成投影。其他灯光配置和 `strip` 沿用通用着色与阴影开关。
+设置 `STEWARD_RENDER_BACKEND=ascend_render` 后，World 和使用同一入口的基准从当前 MuJoCo 模型读取外观，无需改写示范或指定数据集名称。`Cameras(backend="t2")` 使用相同的着色路径。
+
+- 同一张 RGB 或 RGBA 贴图只上传一次。每个几何体独立保存颜色、高光、光泽、自发光和实例 ID。RGBA 贴图使用颜色通道，透明度仍取几何体或材质的 alpha。
+- 模型提供灯光时，读取头灯、平行光、点光和聚光的颜色、方向、衰减与锥角。随刚体运动的灯光使用当前帧位姿。默认允许投影，最多为一盏声明投影的固定灯生成阴影。全部灯光关闭投影时不额外造影。天空盒只显示在背景，不参与环境照明。
+- 常规场景将粗糙度和金属度近似为高光宽度和强度。保留原有 ALOHA 三平行光快速路径和带 `ascend_key` 的专用布光。无灯且仅有默认头灯时沿用 PBR 回退。导入时已丢失的原始材质、光照和背景无法由渲染后端恢复。
+- 使用 `run_render -m checks.appearance` 检查共享贴图、移动灯光、背景颜色和实例 ID。
 
 对照 LIBERO-Spatial 黑碗放盘示范时，用 `Cameras(w, size=128, ss=1, backend="t2", temporal=False)` 逐状态回放。该文件的 `data/demo_0/obs` 第 i 张图需上下翻转，与 `states[i+1]` 配对。仅主视和腕部有原图，侧视只参与三路渲染。其他轨迹需核对各自的分辨率和状态偏移。
 

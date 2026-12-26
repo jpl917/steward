@@ -83,7 +83,8 @@ def shadow_edge():
     from renderer.materials import Materials, unit, vec
 
     s = 128
-    shader = Materials([], [(0.6, 0.0, 0.0)], vec([[0.7, 0.7, 0.7]]))
+    slot = (0.43, 0, 0, 0.4, 0.4, 0.4, 0, -1, 0, 1)
+    shader = Materials([], [slot], [slot])
     shader.sky = vec([0.0, 0.0, 1.0])
     cam = vec([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 100])
     fg = torch.zeros((1, 4, s, s), device="npu")
