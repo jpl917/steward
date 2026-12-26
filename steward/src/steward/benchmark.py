@@ -20,7 +20,7 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.request import urlopen
 
-from steward.benchmark_download import SPLIT_PATHS, DownloadCache, DownloadError, installation, split_manifest
+from steward.benchmark_download import SPLIT_PATHS, DownloadCache, DownloadError, installation, retired_world, split_manifest
 from steward.net import HttpError
 from steward.trajectory import default_root
 
@@ -78,7 +78,7 @@ def _catalog(args):
     catalogs = cache.catalog(args.split, version) if cache else sorted((root / "scenarios").glob("*.toml"))
     scenes = {}
     for file in catalogs:
-        # Open variants do not have independent split assignments.
+        # The standalone open-object Worlds do not have split assignments.
         if args.split and file.name == "steward-open.toml":
             continue
         with file.open("rb") as stream:
@@ -86,6 +86,9 @@ def _catalog(args):
         if type(data.get("version")) is not int or data["version"] != 1 or not isinstance(data.get("scene"), dict):
             raise BenchmarkError(f"{file} needs version 1 and [scene.NAME] entries")
         for name, spec in data["scene"].items():
+            # The mounted and pinned TOML catalogs can still include old paired Worlds.
+            if file.name == "steward-open.toml" and retired_world(name):
+                continue
             if name in scenes or not re.fullmatch("[a-z][a-z0-9_-]*", name):
                 raise BenchmarkError(f"{file} has a duplicate or invalid scenario {name}")
             if not isinstance(spec, dict) or set(spec) - {"body", "python", "port", "smoke", "env", "params",
@@ -111,6 +114,16 @@ def _catalog(args):
                 raise BenchmarkError(f"{file} scene {name} overrides a managed environment variable")
             if cache:
                 cache.portable(name, spec)
+            if "adapters/steward/episode.py" in spec["port"]:
+                env = spec.setdefault("env", {})
+                env["STEWARD_BENCH_ROOT"] = "{root}"
+                env["PYTHONUTF8"] = "1"
+                if not cache:
+                    env["PYTHONPATH"] = os.pathsep.join(filter(None, (
+                        str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH"))))
+                # SFS records can select a newer scene revision than the catalog.
+                spec["requires"] = [p for p in spec.get("requires", [])
+                                    if not p.startswith("sources/steward/data/scenes/")]
             if name in ("libero-pro", "libero-plus") and spec["python"] == f"envs/{name}/bin/python":
                 common = "envs/libero/bin/python"
                 if not (root / spec["python"]).exists() and (root / common).is_file():
@@ -378,7 +391,8 @@ def _drive(args, proc, out, url, body, mode, capture=None):
     with ExitStack() as stack:
         info = {"robot": url, "body": body}
         if mode != "serve":
-            if sys.platform == "win32" and body != "metaworld-sawyer" and args.segmentation_config is None:
+            if (sys.platform == "win32" and body not in ("metaworld-sawyer", "robodojo-arx-x5")
+                    and args.segmentation_config is None):
                 from steward.windows_benchmark import depth_segmenter
                 segmenter = depth_segmenter()
             else:
@@ -492,6 +506,23 @@ def episode_body(root, spec, entry):
     return body
 
 
+def _robodojo_npu_runtime(env):
+    """Preserve activated Ascend paths and card visibility. Registered paths take priority."""
+    keys = ("ASCEND_RT_VISIBLE_DEVICES", "ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "ASCEND_OPP_PATH",
+            "ASCEND_CUSTOM_OPP_PATH", "ASCEND_AICPU_PATH", "ASCEND_CACHE_PATH", "ASCEND_WORK_PATH",
+            "TOOLCHAIN_HOME", "TORCH_DEVICE_BACKEND_AUTOLOAD", "STEWARD_ISAAC51_SOURCE",
+            "STEWARD_NPU_DYNAMICS", "STEWARD_NPU_TEX_VENDOR", "STEWARD_ASCENDSIM_DIR", "STEWARD_NPU_TEX_CACHE")
+    for key in keys:
+        if key in os.environ:
+            env.setdefault(key, os.environ[key])
+    roots = [Path(env[k]).resolve() for k in ("ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "ASCEND_OPP_PATH")
+             if env.get(k)]
+    cann = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+            if p and Path(p).is_absolute() and any(Path(p).resolve().is_relative_to(r) for r in roots)]
+    if cann:
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [env.get("PYTHONPATH"), *cann]))
+
+
 def _command(root, spec, params, body, port, out, renderer, *, smoke=False):
     """Resolve a port or a POSIX smoke script using the same isolated environment on both entry points."""
     interpreter = str(root / spec["python"])
@@ -506,6 +537,8 @@ def _command(root, spec, params, body, port, out, renderer, *, smoke=False):
         command = [arg.format_map(values) for arg in spec["smoke" if smoke else "port"]]
     except (KeyError, IndexError, AttributeError) as exc:
         raise BenchmarkError(f"invalid manifest placeholder {exc}") from exc
+    if body == "robodojo-arx-x5" and params.get("backend") == "isaac-npu":
+        _robodojo_npu_runtime(env)
     if body in _LIBERO_ROOMS.values() and not Path(env.get("STEWARD_PROFILE_PATH", "")).is_file():
         from steward.assets.generated import GENERATED_DIR
 
@@ -541,6 +574,15 @@ def _episode(args, root, spec, out, result):
             raise BenchmarkError(f"install a Steward runtime with the {body} body profile or use serve mode")
     port = _free_port()
     native = spec.get("native")
+    if body == "robodojo-arx-x5":
+        native = "robodojo"
+        backend = params.get("backend", "cpu")
+        renderers = {"cpu": "mujoco-cpu", "cpu-usd": "mujoco-cpu-usd-tex-lit", "isaac": "isaac-rtx",
+                     "physx": "physx-cpu-steward-tex-lit", "isaac-cpu": "physx-cpu-steward-tex-lit",
+                     "isaac-npu": "ascend-t2-isaac-npu"}
+        if backend not in renderers:
+            raise BenchmarkError(f"Unknown RoboDojo backend {backend}")
+        result["renderer"] = renderers[backend]
     command, env = _command(root, spec, params, body, port, out, result["renderer"], smoke=mode == "smoke" and not native)
     timeout = args.bench_timeout if args.bench_timeout is not None else 900
     if timeout <= 0:
@@ -650,7 +692,8 @@ def run_scenario(args) -> int:
             if any(pair.partition("=")[0] in row.get("fixed", ()) for pair in args.bench_set or ()):
                 raise BenchmarkError("cannot override a split selector, choose the scene with --index")
             row["params"] = _parameters({"params": row["params"]}, args.bench_set)
-            if os.name != "posix" and (not cache or name in cache.pins["groups"]) and not spec.get("native"):
+            if (os.name != "posix" and spec.get("body") != "robodojo-arx-x5"
+                    and (not cache or name in cache.pins["groups"]) and not spec.get("native")):
                 raise BenchmarkError(f"{name} requires a Linux adapter")
             if spec.get("install"):
                 raise BenchmarkError(f"install Windows dependencies with: {spec['install']}")
@@ -666,12 +709,13 @@ def run_scenario(args) -> int:
         failed = 0
         for row in rows:
             name = row["scenario"].removeprefix("bench:")
+            run_root = root
             if cache:
-                cache.prepare(name)
-                if missing := _missing(root, scenes[name]):
+                run_root = cache.prepare(name) or root
+                if missing := _missing(run_root, scenes[name]):
                     raise BenchmarkError(f"download incomplete for {name}: {', '.join(missing)}")
             out = Path(tempfile.mkdtemp(prefix=name + "-", dir=runs))
-            status = _run_one(args, root, scenes[name], out, row | {"mode": mode, "renderer": "native"})
+            status = _run_one(args, run_root, scenes[name], out, row | {"mode": mode, "renderer": "native"})
             if status == 130:
                 return status
             failed += status != 0

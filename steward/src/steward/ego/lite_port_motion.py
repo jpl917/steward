@@ -109,7 +109,13 @@ COMMON=('All poses are absolute in odometry metres, +Z up, radians, quaternion [
         'or {key:"published_key",offset_m:[dx,dy,dz]} referencing your fresh track. '
         'Optional q or yaw_rad. Gripper strings open/close. Goals stay latched. '
         'No automatic object classification or avoidance. Reobserve after contact.')
+DUAL_ARM = ('robotwin', 'robodojo')
 GUIDES={
+    'robodojo':('Two fixed ARX X5 arms. +X right, +Y forward, +Z up. Use tcp_left and/or tcp_right for grasp '
+                'centers (xyz, q for orientation, yaw_rad for vertical fingers with jaw opening along +Y at zero yaw). '
+                'Alternatively send joints L_joint1..6 and R_joint1..6 in radians. gripper_left and gripper_right '
+                'accept open, close or a fraction (1 open). Each waypoint advances one 25 Hz action. Omit ticks. '
+                'Repeat targets to settle and verify measured opening. '),
     'libero':('Fixed Panda. Waypoint fields tcp (grasp center), gripper, ticks (1..100 default 8 at 20 Hz). '
               'tcp accepts xyz for vertical jaws, optional yaw_rad about +Z, q for arbitrary grip-site orientation, or 4x4 transform. '
               'Vertical default has local +Z down and local Y jaw opening along odometry X. '
@@ -160,7 +166,7 @@ def prepare(robot,waypoints,tracks):
     for i,wp in enumerate(waypoints):
         if not isinstance(wp,dict):raise ValueError('each waypoint must be an object')
         params=wp.copy();cmd={};errors={}
-        twin=robot.group=='robotwin'
+        twin=robot.group in DUAL_ARM
         ticks=params.pop('ticks',1 if twin else 8)
         if type(ticks)!=int or not 1<=ticks<=(1 if twin else 100):raise ValueError('invalid ticks for this port')
         for k in ('gripper_left','gripper_right') if twin else ('gripper',):

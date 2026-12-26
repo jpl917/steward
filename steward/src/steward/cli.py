@@ -195,7 +195,7 @@ def _host(args, run_dir: Path, start: bool = True):
                        wca_port=args.wca_port, robot_ports=ports, chat=_chat_config(args),
                        phase=args.phase, fallback_phase=LATEST_PHASE, bind_wait_s=getattr(args, "bind_wait", 0.0),
                        pause_on_perception_fault=getattr(args, "pause_on_perception_fault", False),
-                       freeze_idle=args.freeze_idle, body=getattr(args, "body", None),
+                       freeze_idle=args.freeze_idle, body=getattr(args, "body", None), use_published=True,
                        dispatch_task=getattr(args, "dispatch_task", False),
                        odom_drift=getattr(args, "odom_drift", False),
                        appearance=getattr(args, "appearance", DEFAULT_WORLD_APPEARANCE),
@@ -303,7 +303,8 @@ def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float 
                action_cameras: bool = False, body_controls: bool = False):
     from steward.authoring.imported_kitchens import PANDAOMRON
 
-    engine = os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower()
+    default_engine = "universal_lite" if body == "robodojo-arx-x5" else "stock"
+    engine = os.environ.get("STEWARD_EGO_ENGINE", default_engine).strip().lower()
     assisted = engine == "universal_lite"
     if assisted and (body_controls or action_cameras):
         raise ValueError(f"{engine} expects a standard Robot Port")
@@ -647,11 +648,8 @@ def cmd_up(args) -> int:
 
 
 def cmd_demo(args) -> int:
-    from steward.authoring.service import AuthoringService, build_default_kitchen
     from steward.mission import MissionFailed, cup_to_table
 
-    if "phase0-kitchen" not in AuthoringService(args.root).list_scenarios():
-        build_default_kitchen(AuthoringService(args.root))
     run_dir = Path(args.root) / "runs" / ("demo-" + time.strftime("%Y%m%d-%H%M%S"))
     host = _host(args, run_dir)
     runtime, api = _start_ego(host.robot_servers["w:robot-1"].url, 0, run_dir / "ego",
@@ -815,7 +813,7 @@ def _cobot_scripted(args) -> int:
     from steward.phases import phase_modules
 
     run_dir = Path(args.root) / "runs" / ("cobot-" + time.strftime("%Y%m%d-%H%M%S"))
-    host = _host(args, run_dir)  # builds the builtin scenario on first use
+    host = _host(args, run_dir)
     sim = host.sim
     robot_id = host.scenario["robots"][0]
     if host.embodiments[robot_id]["id"] != "cobot-magic":
@@ -962,10 +960,6 @@ def cmd_shuttle(args) -> int:
         def world_scene():
             return call("GET", f"{args.wca.rstrip('/')}/wca/scene")
     else:
-        from steward.authoring.service import AuthoringService, build_default_kitchen
-
-        if args.scenario not in AuthoringService(args.root).list_scenarios():
-            build_default_kitchen(AuthoringService(args.root))
         run_dir = Path(args.root) / "runs" / ("shuttle-" + time.strftime("%Y%m%d-%H%M%S"))
         host = _host(args, run_dir)
         runtime, api = _start_ego(host.robot_servers["w:robot-1"].url, 0, run_dir / "ego",
@@ -1048,11 +1042,8 @@ def cmd_chores(args) -> int:
             boxes = {g["id"]: g for g in call("GET", f"{wca}/console/state")["groundTruth"]}
             return call("GET", f"{wca}/wca/scene"), boxes
     else:
-        from steward.authoring.service import AuthoringService, build_default_kitchen
         from steward.world.console import console_state
 
-        if args.scenario not in AuthoringService(args.root).list_scenarios():
-            build_default_kitchen(AuthoringService(args.root))
         run_dir = Path(args.root) / "runs" / ("chores-" + time.strftime("%Y%m%d-%H%M%S"))
         host = _host(args, run_dir)
         runtime, api = _start_ego(host.robot_servers["w:robot-1"].url, 0, run_dir / "ego",

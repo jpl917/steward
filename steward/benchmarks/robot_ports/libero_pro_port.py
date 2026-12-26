@@ -8,6 +8,9 @@ max_steps 600). Cameras: the official ``agentview`` and ``robot0_eye_in_hand`` a
 plus metric depth (``camera_depths=True``). Success: ``env.check_success()`` after every ``env.step``, on the evaluator
 channel only (``<out>/eval.json`` or ``$STEWARD_EVAL_FD``).
 
+Instruction: ``OffScreenRenderEnv.language_instruction`` (parsed from the task's BDDL ``(:language ...)`` clause) takes
+precedence over ``task.language``, which LIBERO-PRO derives from the unperturbed BDDL filename.
+
 Suite registration: if the environment provides the ``adapter.libero.pro`` registrar alongside stock LIBERO, it is
 registered automatically before resolving ``--suite``; standalone LIBERO-PRO checkouts that register their suites
 directly in ``libero.libero.benchmark`` work without it.
@@ -41,6 +44,14 @@ def _register_pro_suites() -> None:
         return
     if hasattr(pro_mod, "register"):
         pro_mod.register()
+
+
+def _resolve_instruction(env, task) -> str:
+    """Prefer the BDDL ``(:language ...)`` clause parsed by ``OffScreenRenderEnv`` over filename-derived ``task.language``."""
+    env_lang = str(getattr(env, "language_instruction", "") or "").strip()
+    if env_lang:
+        return env_lang
+    return str(getattr(task, "language", "") or "").strip()
 
 
 class LiberoProPort(lb.LiberoPort):
@@ -78,7 +89,7 @@ class LiberoProPort(lb.LiberoPort):
         else:
             kw.update(has_offscreen_renderer=False, use_camera_obs=False)
         self.env = OffScreenRenderEnv(**kw)
-        self.instruction = task.language or getattr(self.env, "language_instruction", "")
+        self.instruction = _resolve_instruction(self.env, task)
         self.env.seed(0)
         self.obs = self.env.reset()
         init_path = os.path.join(get_libero_path("init_states"), task.problem_folder, task.init_states_file)
