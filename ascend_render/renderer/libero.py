@@ -30,7 +30,9 @@ def channel(a):
 class TableLights:
     def __init__(self, m):
         h = m.vis.headlight
-        self.head = [channel(x * h.active) for x in (h.ambient, h.diffuse, h.specular)]
+        # LIBERO demos use the legacy headlight even when MuJoCo 4 reports auto (2).
+        enabled = bool(h.active)
+        self.head = [channel(x * enabled) for x in (h.ambient, h.diffuse, h.specular)]
         # Mirror X and convert metres to centimetres, as in assets.build.
         self.spots = [
             (
