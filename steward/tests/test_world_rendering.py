@@ -89,6 +89,18 @@ def test_world_keeps_local_rendering_and_accepts_explicit_backends(monkeypatch, 
     hybrid.HybridNpuRenderer.assert_not_called()
 
 
+def test_ascend_render_requires_a_card_and_uses_its_own_adapter(monkeypatch, backends):
+    monkeypatch.setenv("STEWARD_RENDER_BACKEND", "ascend_render")
+    model = object()
+    with pytest.raises(ValueError, match="NPU_DEVICE"):
+        world_renderer(model, 120, 160, scene=None)
+    adapter = Mock()
+    monkeypatch.setitem(sys.modules, "ascend_render.renderer.world", SimpleNamespace(AscendRenderer=adapter))
+    monkeypatch.setenv("NPU_DEVICE", "0")
+    assert world_renderer(model, 120, 160, scene=None) is adapter.return_value
+    adapter.assert_called_once_with(model, 120, 160)
+
+
 def test_assigned_npu_draws_mesh_even_with_previous_hybrid_settings(monkeypatch, backends):
     hybrid, tex = backends
     monkeypatch.setenv("NPU_DEVICE", "0")

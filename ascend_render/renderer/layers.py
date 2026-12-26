@@ -52,10 +52,15 @@ class Layers:
                 colors.append([*rgba[:3], rgba[3], label, 0.16 if clear else 0.65, 0, 0])
             else:
                 opaque.append(part)
-        if not opaque:
-            raise ValueError("T2 needs at least one opaque geometry")
+        if not parts:
+            raise ValueError("T2 needs at least one visible geometry")
         if panes:
             self.glass = T2(panes, size, cams, m, ids=ids, flat=colors)
+            if not opaque:
+                # Asset previews can consist of a single translucent mesh.
+                self.main = self.glass
+                self.passes = [self.main]
+                return
         reflector = plane(m, d, [lookup[id(part)] for part in opaque])
         reflectivity = {}
         self.polished = False

@@ -287,7 +287,7 @@ def lamp_cam(m, d, size):
             )
         c = d.light_xpos[key] * [-100, 100, 100]
         f = d.light_xdir[key] * [-1, 1, 1]
-    else:
+    elif {"robot0_agentview_left", "robot0_agentview_right"} <= {m.camera(i).name for i in range(m.ncam)}:
         ids = [m.camera("robot0_agentview_" + side).id for side in ("left", "right")]
         eyes = d.cam_xpos[ids] * [-100, 100, 100]
         side = eyes[1] - eyes[0]
@@ -297,6 +297,11 @@ def lamp_cam(m, d, size):
         c[2] = 216
         f = eyes.mean(0) + front * 100 - c
         f[2] = 110 - c[2]
+    else:
+        # Free World cameras need a stable key even in models with no named cameras.
+        target = m.stat.center * [-100, 100, 100]
+        f = d.light_xdir[0] * [-1, 1, 1] if m.nlight else np.array([0.5, 0.4, -1.0])
+        c = target - f * max(100, 65 * m.stat.extent)
     f /= np.linalg.norm(f)
     up = [0, 0, 1] if abs(f[2]) < 0.99999 else [0, 1, 0]
     r = np.cross(up, f)

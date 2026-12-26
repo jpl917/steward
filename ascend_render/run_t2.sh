@@ -3,8 +3,8 @@
 set -eo pipefail
 cd "$(dirname "$0")"
 src="$PWD/../steward"
-export PYTHONPATH="$src/npu/ascendsim/common/npu_ascriptor_t2/src_tree/src:$src/npu/src:$src/src:$PWD:$PYTHONPATH"
-export STEWARD_RENDER_BACKEND=npu_tex
+export PYTHONPATH="$PWD/..:$src/npu/ascendsim/common/npu_ascriptor_t2/src_tree/src:$src/npu/src:$src/src:$PWD:$PYTHONPATH"
+export STEWARD_RENDER_BACKEND="${STEWARD_RENDER_BACKEND:-npu_tex}"
 export STEWARD_NPU_TEX_CACHE="${STEWARD_NPU_TEX_CACHE:-$PWD/build/cache}"
 build="$PWD/build/t2"
 export STEWARD_NPU_TEX_VENDOR="${STEWARD_NPU_TEX_VENDOR:-$build/custom_op/vendors/customize}"

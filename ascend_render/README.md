@@ -27,6 +27,21 @@ run_render scenes.py --backend t2 --ss 1 --segmentation
 
 卡号 2 和 CPU 158–167 对应这台服务器的 NUMA 拓扑。只使用 SpatialRT 时，编译 `build.sh` 后可直接在容器的 `ascend_render/` 下运行 `python benchmark.py`。T2 的 `build` 命令要求新的构建目录。已有安装可通过 `STEWARD_NPU_TEX_VENDOR` 指定。切换 Steward 版本后请复测，融合版使用了 `46c87bc53a` 的 DeviceBatchFrame 内部接口。
 
+## 在 Steward World 中启用
+
+在配置好 CANN、torch_npu 和上述两个算子的环境里，从仓库根目录运行。这里以物理卡 6 为例，按实际分配修改卡号。
+
+```bash
+export NPU_DEVICE=6
+export STEWARD_RENDER_BACKEND=ascend_render
+bash ascend_render/run_t2.sh ../steward/scripts/render_world_gallery.py phase0-kitchen \
+    --width 320 --height 240 --out build/gallery
+```
+
+`run_t2.sh` 会切换到 `ascend_render/`，保留显式指定的后端。未指定时仍使用 `npu_tex`。直接启动 Steward 时，请把仓库根目录、`steward/src` 和 `steward/npu/src` 加入 `PYTHONPATH`，并先加载 T2 算子环境。
+
+World 的自由相机和具名相机按请求尺寸输出 RGB、米制深度和实例 ID。每次 `update_scene` 后首次读取会在当前进程的指定卡上执行融合渲染，后续读取复用同一帧。支持方形像素的透视相机。切换视场角或可见几何时会重新录制计算图。批量三路采集仍使用下方的 `Cameras` 接口。
+
 ## 相机接口
 
 ```python

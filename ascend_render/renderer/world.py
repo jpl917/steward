@@ -1,0 +1,91 @@
+"""Steward World camera adapter for the fused Ascend renderer."""
+
+import os
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+from steward_npu.renderer_tex.scene_export import camera_from_scene, dynamic_signature
+from steward_npu.renderer_tex.tex_renderer import TexNpuRenderer
+
+from .view import View
+
+
+class _Overlay:
+    """Override camera arrays without writing into the shared MjModel or MjData."""
+
+    def __init__(self, source, **fields):
+        self._source = source
+        self.__dict__.update(fields)
+
+    def __getattr__(self, name):
+        return getattr(self._source, name)
+
+
+class AscendRenderer(TexNpuRenderer):
+    """Reuse World scene updates and the three output modes with one NPU graph."""
+
+    def __init__(self, model, height, width):
+        super().__init__(model, height, width)
+        card = os.environ["NPU_DEVICE"]
+        visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+        cards = [s.strip() for s in visible.split(",")] if visible else None
+        if cards is not None and card not in cards:
+            raise ValueError(f"NPU_DEVICE={card} is outside ASCEND_RT_VISIBLE_DEVICES={visible}")
+        self._device = cards.index(card) if cards else int(card)
+        self._view = None
+
+    @torch.no_grad()
+    def _render_all(self):
+        m, d = self.model, self._data
+        (fx, fy, cx, cy), pose, near, far = camera_from_scene(self.scene, self.width, self.height)
+        if not np.isclose(fx, fy, rtol=1e-4):
+            raise ValueError("ascend_render requires square camera pixels")
+        # Pad the sensor to a square tile grid, preserving focal length in pixels.
+        radius = max(cx, self.width - cx, cy, self.height - cy)
+        size = max(32, 16 * int(np.ceil(radius / 8)))
+        x, y = round(size / 2 - cx), round(size / 2 - cy)
+        fovy = np.rad2deg(2 * np.arctan(size / (2 * fy)))
+        # Convert the OpenCV basis to MuJoCo's right/up/back camera convention.
+        axes = pose[:3, :3] * [1, -1, -1]
+        data = _Overlay(
+            d, cam_xpos=np.vstack((d.cam_xpos, pose[:3, 3])), cam_xmat=np.vstack((d.cam_xmat, axes.ravel()))
+        )
+        key = dynamic_signature(m, self._option), size, fovy, near
+        with torch.npu.device(self._device):
+            if self._view is None or key != self._key:
+                self._release()
+                model = _Overlay(
+                    m,
+                    near_cm=near * 100,
+                    cam_fovy=np.append(m.cam_fovy, fovy),
+                    geom_group=np.where(self._option.geomgroup[m.geom_group], 0, 5),
+                    site_group=np.where(self._option.sitegroup[m.site_group], 0, 5),
+                )
+                world = SimpleNamespace(model=model, data=data)
+                with torch.npu.stream(torch.npu.Stream()):
+                    self._view = View(
+                        world, [m.ncam], size, 1, segmentation=True, backend="t2", temporal=False, sites=True
+                    )
+                self._key = key
+            view = self._view
+            with torch.npu.stream(view.stream):
+                view.submit(data)
+                view.finish(False)
+                rgb, depth, ids = (a[0, y : y + self.height, x : x + self.width] for a in view.output)
+                valid = (depth > 0) & (depth < far)
+                rgb = torch.where(valid[..., None], rgb, 0)
+                depth = torch.where(valid, depth, far)
+                ids = torch.where(valid[..., None], ids, -1)
+                return rgb.cpu().numpy(), depth.cpu().numpy(), ids.cpu().numpy()
+
+    def _release(self):
+        if self._view is not None:
+            self._view.close()
+            self._view = None
+
+    def close(self):
+        if self._view is not None:
+            with torch.npu.device(self._device):
+                self._release()
+        super().close()

@@ -95,7 +95,8 @@ class T2:
             ex=torch.zeros(len(F), device=V.device, dtype=torch.int8),
         )
         f = 0.5 * size / np.tan(np.deg2rad(0.5 * m.cam_fovy[cams]))
-        self.intrinsic = dev(np.float32([[a, a, size * 0.5, size * 0.5, 1.2, 1.0, size, size] for a in f]))
+        near = getattr(m, "near_cm", 1.2)
+        self.intrinsic = dev(np.float32([[a, a, size * 0.5, size * 0.5, near, 1.0, size, size] for a in f]))
         self.cams = cams
         self.capacity = [131072, 131072, 65536]
         self.batch = None

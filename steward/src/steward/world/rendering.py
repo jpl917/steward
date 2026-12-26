@@ -19,13 +19,17 @@ def world_renderer(model: mujoco.MjModel, height: int, width: int, *, scene: Sce
     backend = world_backend()
     if backend == "mujoco":
         return mujoco.Renderer(model, height, width)
-    if backend not in {"npu_hybrid", "npu_tex", "npu_dynamic"}:
+    if backend not in {"ascend_render", "npu_hybrid", "npu_tex", "npu_dynamic"}:
         raise ValueError(f"Unknown STEWARD_RENDER_BACKEND {backend!r}")
     device = os.environ.get("NPU_DEVICE", "")
     if not device.isdecimal():
         raise ValueError(f"NPU_DEVICE must name one physical NPU card index for {backend}")
 
     try:
+        if backend == "ascend_render":
+            from ascend_render.renderer.world import AscendRenderer
+
+            return AscendRenderer(model, height, width)
         if backend == "npu_tex":
             from steward_npu.renderer_tex.tex_renderer import TexNpuRenderer
 
@@ -38,6 +42,10 @@ def world_renderer(model: mujoco.MjModel, height: int, width: int, *, scene: Sce
 
         return HybridNpuRenderer(model, height, width)
     except ModuleNotFoundError as exc:
+        if exc.name == "ascend_render":
+            raise RuntimeError(
+                "Add the Steward repository root to PYTHONPATH or use ascend_render/run_t2.sh."
+            ) from exc
         if exc.name != "steward_npu":
             raise
         raise RuntimeError(

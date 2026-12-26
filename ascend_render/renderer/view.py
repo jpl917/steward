@@ -42,6 +42,9 @@ class View:
                 studio=self.mat.fills is not None,
             )
             self.render = self.layers.main
+            if self.render is self.layers.glass:
+                shadows = False
+                self.casters = fixed = None
             self.robot = self.room = None
         else:
             self.render = Renderer(size * ss)
@@ -99,6 +102,12 @@ class View:
         cam = self.device_inputs[0]
         eye, ray = to_world(cam, self.render.size)
         rays = eye, ray, unit(-ray)
+        if self.fusion and self.render is self.layers.glass:
+            depth = torch.full_like(ray[:, 0], 1.0e8)
+            rgb, depth, label = self.layers.overlay(
+                torch.zeros_like(ray), depth, [depth] if self.mat.indexed else [], self.device_inputs[1]
+            )
+            return self._resolve(rgb, depth, label, cam)
         shading_normal = None
         if self.fusion:
             fg, room, local, shading_normal, reflectivity = self.render.draw(self.device_inputs[1], eye, ray)
@@ -128,6 +137,9 @@ class View:
                     else resolve(rgb)
                 )
             rgb, depth, label = self.layers.overlay(rgb, depth, label, self.device_inputs[1])
+        return self._resolve(rgb, depth, label, cam)
+
+    def _resolve(self, rgb, depth, label, cam):
         if self.sites:
             rgb, depth, label = self.sites.overlay(rgb, depth, label, cam, *self.device_inputs[-2:])
         if self.ss > 1:
