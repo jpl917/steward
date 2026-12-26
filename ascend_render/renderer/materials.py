@@ -128,15 +128,21 @@ def ambient(z):
 
 
 class Materials:
-    def __init__(self, pages, texmap, palette, ids=None, mip=False):
+    def __init__(self, pages, texmap, palette, ids=None, mip=False, lights=None):
+        self.lights = lights
         self.fills = None
         self.shadow_share = self.light_gain = 1.0
         self.palette = palette
         # One lookup for the visible surface, sharing roughness, metallic and UV mode.
         room = vec(texmap)
         self.pages = len(room)
-        rough = torch.where(palette[:, :1] > 0.75, 0.31, 0.43)
-        arm = torch.cat((rough, torch.zeros_like(palette[:, 1:]), palette.square() * 0.82), 1)
+        if lights is not None:
+            arm = torch.cat(
+                (torch.full_like(palette[:, :2], 0.5), torch.zeros_like(palette[:, :1]), palette.square()), 1
+            )
+        else:
+            rough = torch.where(palette[:, :1] > 0.75, 0.31, 0.43)
+            arm = torch.cat((rough, torch.zeros_like(palette[:, 1:]), palette.square() * 0.82), 1)
         self.params = torch.cat((F.pad(room, (0, 3)), arm))
         self.arm_count = len(palette)
         self.indexed = ids is not None
@@ -149,8 +155,9 @@ class Materials:
             meta[len(room_ids) :, 0] = 0
             self.params = torch.cat([self.params.index_select(0, dev(indices)), vec(meta)], 1)
             self.pages, self.arm_count = len(room_ids), len(arm_ids)
-        self.pyramid = Pyramid(pages) if mip else None
+        self.pyramid = None
         if mip:
+            self.pyramid = Pyramid(pages, bias=0.0) if lights else Pyramid(pages)
             return
         self.size = 512
         s = self.size
@@ -214,12 +221,17 @@ class Materials:
         v = torch.where(wall, -P[:, 2] * 0.014, v)
         tex = self.sample(page, u, v).square()
         base = torch.where(hit, color, tex)
-        rough = rough.clamp(0.24, 0.95)
+
         N = (
             normal(P, fg, room, V, slot)
             if shading_normal is None
             else unit(torch.where(dot(shading_normal, V) < 0, -shading_normal, shading_normal))
         )
+        if self.lights is not None:
+            # The same two surface channels carry MJCF specular and shininess here.
+            rgb = self.lights(P, N, rays[1], base, rough, metal)
+            return (rgb, z[:, 0] * 0.01, info[:, 7]) if self.indexed else (rgb, z[:, 0] * 0.01)
+        rough = rough.clamp(0.24, 0.95)
         vis, dist, fx, fy = visibility(P, cam, shadow, self.fills) if shadow is not None else (None,) * 4
         ao = ambient(z.clamp_max(1600.0))
         rgb = torch.empty_like(P, memory_format=torch.contiguous_format)

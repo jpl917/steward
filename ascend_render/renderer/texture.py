@@ -9,7 +9,7 @@ from .strip import dev
 
 
 @triton.jit
-def _footprint(U, V, PAGE, LOD, W: tl.constexpr, B: tl.constexpr):
+def _footprint(U, V, PAGE, LOD, OFFSET: tl.constexpr, W: tl.constexpr, B: tl.constexpr):
     row = tl.program_id(0)
     x = tl.arange(0, B)
     i = row * W + tl.minimum(x, W - 1)
@@ -34,14 +34,15 @@ def _footprint(U, V, PAGE, LOD, W: tl.constexpr, B: tl.constexpr):
             ok = valid & (tl.load(PAGE + j) == pg)
             best = tl.minimum(best, tl.where(ok, du * du + dv * dv, 1.0))
         rho = tl.maximum(rho, tl.where(best < 0.04, best, 0.0))
-    # Bias towards the finer level to retain detail under temporal accumulation.
-    level = tl.maximum(0.0, 0.5 * tl.log2(tl.maximum(rho, 1.0e-10)) + 8.70)
+    level = tl.maximum(0.0, 0.5 * tl.log2(tl.maximum(rho, 1.0e-10)) + OFFSET)
     tl.store(LOD + i, tl.minimum(level, 9.0), x < W)
 
 
 class Pyramid:
-    def __init__(self, pages):
+    def __init__(self, pages, bias=-1.30):
+        # The default favours detail under temporal accumulation.
         size = 1024
+        self.offset = size.bit_length() - 1 + bias
         levels = []
         # Store each wrapped bilinear neighbourhood as one compact gather.
         tiles = [torch.zeros((3, size, size), dtype=torch.uint8, device="npu")]
@@ -72,7 +73,7 @@ class Pyramid:
         s = u.shape[-1]
         lod = torch.empty_like(u, memory_format=torch.contiguous_format)
         _footprint[(u.numel() // s,)](
-            u.contiguous(), v.contiguous(), page.contiguous(), lod, s, triton.next_power_of_2(s)
+            u.contiguous(), v.contiguous(), page.contiguous(), lod, self.offset, s, triton.next_power_of_2(s)
         )
         level = lod.int()
         blend = (lod - level.float())[:, None]

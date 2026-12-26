@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from .assets import build
+from .libero import TableLights, tabletop
 from .materials import Materials, lamp_cam, to_world, unit
 from .resolve import History, resolve
 from .strip import Renderer, camera, dev, pose
@@ -17,11 +18,15 @@ class View:
         self.m, self.cams, self.ss = w.model, cams, ss
         self.body_ids = segmentation == "body"
         self.fusion = backend == "t2"
+        table = self.fusion and tabletop(self.m)
+        shadows = shadows and not table
         lookup = {} if self.fusion else None
         self.robot, self.room, palette, pages, slots, self.casters, fixed, ids = build(
-            self.m, segmentation, self.fusion, lookup, shadows=shadows
+            self.m, segmentation, self.fusion, lookup, shadows=shadows, tabletop=table
         )
-        self.mat = Materials(pages, slots, palette, ids, mip=self.fusion)
+        self.mat = Materials(
+            pages, slots, palette, ids, mip=self.fusion, lights=TableLights(self.m) if table else None
+        )
         self.lamp, self.mat.shadow_share, self.mat.light_gain, self.mat.fills = lamp_cam(self.m, w.data, 256)
         if self.fusion:
             from .layers import Layers

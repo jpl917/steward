@@ -109,7 +109,7 @@ def caster(body, v, n, c, f):
     return body, v, np.zeros_like(v), attr, f
 
 
-def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True):
+def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True, tabletop=False):
     room_ids, arm_ids = [(0, -1)], [(0, -1)]
     textured = []
     robot = []
@@ -144,6 +144,10 @@ def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True):
             mid = m.geom_matid[i]
             tid = int(m.mat_texid[mid, 1]) if mid >= 0 else -1
             key = tid if tid >= 0 else tuple(mat(m, i)[:3])
+            if tabletop:
+                # One texture can be shared by materials with different highlights.
+                spec, shine = (m.mat_specular[mid], m.mat_shininess[mid]) if mid >= 0 else (0.5, 0.5)
+                key = (key, spec, shine)
             if key not in texmap:
                 texmap[key] = len(texmap) + 1
                 if tid >= 0:
@@ -155,31 +159,36 @@ def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True):
                 else:
                     pixels = np.array([[mat(m, i)[:3] * 255]], np.uint8)
                 pages.append(pixels)
-                name = (
-                    m.texture(tid).name.lower()
-                    if tid >= 0
-                    else (m.material(mid).name.lower() if mid >= 0 else "")
-                )
-                # MuJoCo imports often omit the PBR channels. Use surface-family defaults.
-                metal = any(word in name for word in ("metal", "steel", "chrome", "handle", "faucet"))
-                stone = name.startswith("counter/")
-                tile = name.startswith("wall_") and "backing" not in name
-                rough = (
-                    0.28
-                    if metal
-                    else 0.33
-                    if stone
-                    else 0.47
-                    if tile
-                    else 0.42
-                    if "cabinet" in name
-                    else 0.61
-                )
-                if mid >= 0 and 0 < m.mat_roughness[mid] < 1:
-                    rough = m.mat_roughness[mid]
-                metallic = max(float(m.mat_metallic[mid]) if mid >= 0 else 0.0, 0.86 if metal else 0.0)
-                params.append((rough, metallic, 1.0 if stone else 2.0 if tile else 0.0))
+                if tabletop:
+                    params.append((spec, shine, 0.0))
+                else:
+                    name = (
+                        m.texture(tid).name.lower()
+                        if tid >= 0
+                        else (m.material(mid).name.lower() if mid >= 0 else "")
+                    )
+                    # MuJoCo imports often omit the PBR channels. Use surface-family defaults.
+                    metal = any(word in name for word in ("metal", "steel", "chrome", "handle", "faucet"))
+                    stone = name.startswith("counter/")
+                    tile = name.startswith("wall_") and "backing" not in name
+                    rough = (
+                        0.28
+                        if metal
+                        else 0.33
+                        if stone
+                        else 0.47
+                        if tile
+                        else 0.42
+                        if "cabinet" in name
+                        else 0.61
+                    )
+                    if mid >= 0 and 0 < m.mat_roughness[mid] < 1:
+                        rough = m.mat_roughness[mid]
+                    metallic = max(float(m.mat_metallic[mid]) if mid >= 0 else 0.0, 0.86 if metal else 0.0)
+                    params.append((rough, metallic, 1.0 if stone else 2.0 if tile else 0.0))
             if m.geom_type[i] == mj.mjtGeom.mjGEOM_BOX and mid >= 0:
+                if tabletop:
+                    uv[:, 1] = 1 - uv[:, 1]
                 uv = uv * m.mat_texrepeat[mid]
             room_ids.append((texmap[key], ident))
             c = np.column_stack(

@@ -90,6 +90,12 @@ run_render benchmark.py --backend t2 --ss 1 --sites --segmentation --host --pipe
 | LIBERO-Spatial · 黑碗放盘 demo_0 | 128×128，HDF5 中的 agentview_rgb 与 eye_in_hand_rgb | 两路记录视角，另加模型中的 sideview |
 | RoboTwin 2.0 · 方块排序 episode0 | 320×240，HDF5 中的四路 RGB | 头部、左腕、右腕，未用前视 |
 
+### LIBERO 桌面场景
+
+`backend="t2"` 会识别带 `canonical_agentview`、桌面、后墙、夹爪及两盏固定无投影聚光灯的 LIBERO 场景。该路径使用 MJCF 头灯、聚光锥、材质高光和原始纹理方向，并按像素覆盖范围选择纹理层级。两盏灯均声明 `castshadow="false"` 时尊重原场景，不额外合成投影。其他灯光配置和 `strip` 沿用通用着色与阴影开关。
+
+对照 LIBERO-Spatial 黑碗放盘示范时，用 `Cameras(w, size=128, ss=1, backend="t2", temporal=False)` 逐状态回放。该文件的 `data/demo_0/obs` 第 i 张图需上下翻转，与 `states[i+1]` 配对。仅主视和腕部有原图，侧视只参与三路渲染。其他轨迹需核对各自的分辨率和状态偏移。
+
 ### RoboTwin 2.0 三路预览
 
 `checks.robotwin` 只适用于 `blocks_ranking_rgb` 的 `aloha-agilex_clean_50/data/episode0.hdf5`。准备阶段需要 h5py、pycollada、NumPy 和 Pillow。输入为 RoboTwin 源码及其资产目录和原始 HDF5。输出到单独的构建目录，避免与其他场景混用。
