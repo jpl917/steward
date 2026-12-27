@@ -9,13 +9,26 @@ from .strip import dev
 
 
 @triton.jit
-def _footprint(U, V, PAGE, LOD, OFFSET: tl.constexpr, W: tl.constexpr, B: tl.constexpr):
+def _footprint(
+    U,
+    V,
+    PAGE,
+    LOD,
+    RES,
+    OFF,
+    PAGES: tl.constexpr,
+    SIZE: tl.constexpr,
+    OFFSET: tl.constexpr,
+    W: tl.constexpr,
+    B: tl.constexpr,
+):
+    # Mask invalid lanes instead of turning contiguous reads into indirect gathers.
     row = tl.program_id(0)
     x = tl.arange(0, B)
-    i = row * W + tl.minimum(x, W - 1)
-    u = tl.load(U + i)
-    v = tl.load(V + i)
-    pg = tl.load(PAGE + i)
+    i = row * W + x
+    u = tl.load(U + i, x < W, 0.0)
+    v = tl.load(V + i, x < W, 0.0)
+    pg = tl.load(PAGE + i, x < W, 0.0)
     # Pick a one-sided difference on the same surface at silhouettes and UV seams.
     rho = tl.full((B,), 0.0, tl.float32)
     for axis in tl.static_range(2):
@@ -28,20 +41,26 @@ def _footprint(U, V, PAGE, LOD, OFFSET: tl.constexpr, W: tl.constexpr, B: tl.con
             else:
                 valid = (row % W + step >= 0) & (row % W + step < W)
                 j = i + step * W
-            j = tl.where(valid, j, i)
-            du = tl.load(U + j) - u
-            dv = tl.load(V + j) - v
-            ok = valid & (tl.load(PAGE + j) == pg)
+            valid = valid & (x < W)
+            du = tl.load(U + j, valid, 0.0) - u
+            dv = tl.load(V + j, valid, 0.0) - v
+            ok = valid & (tl.load(PAGE + j, valid, 0.0) == pg)
             best = tl.minimum(best, tl.where(ok, du * du + dv * dv, 1.0))
         rho = tl.maximum(rho, tl.where(best < 0.04, best, 0.0))
     level = tl.maximum(0.0, 0.5 * tl.log2(tl.maximum(rho, 1.0e-10)) + OFFSET)
-    tl.store(LOD + i, tl.minimum(level, 9.0), x < W)
+    level = tl.minimum(level, 9.0)
+    tl.store(LOD + i, level, x < W)
+    # Mip levels are packed largest first. A geometric sum replaces a hot table read.
+    size = SIZE >> level.to(tl.int32)
+    off = ((SIZE * SIZE - size * size) // 3) * (4 * PAGES)
+    tl.store(RES + i, size, x < W)
+    tl.store(OFF + i, off, x < W)
 
 
 class Pyramid:
     def __init__(self, pages, bias=-1.30):
         # The default favours detail under temporal accumulation.
-        size = 1024
+        self.size = size = 1024
         self.offset = size.bit_length() - 1 + bias
         levels = []
         # Store each wrapped bilinear neighbourhood as one compact gather.
@@ -56,10 +75,9 @@ class Pyramid:
             tiles.append(t[0].round().byte())
         t = torch.stack(tiles)
         del tiles
-        offsets = []
+        self.pages = len(t)
         while True:
             s = t.shape[-1]
-            offsets.append((sum(len(p) for p in levels), s))
             tex = t.permute(0, 2, 3, 1)
             row = torch.cat((tex, tex.roll(-1, 2)), -1)
             levels.append(torch.cat((row, row.roll(-1, 1)), -1).reshape(-1, 12))
@@ -67,18 +85,29 @@ class Pyramid:
                 break
             t = F.avg_pool2d(t.half(), 2).round().byte()
         self.table = torch.cat(levels)
-        self.offsets = torch.tensor(offsets, device="npu", dtype=torch.int32)
 
     def sample(self, page, u, v):
         s = u.shape[-1]
         lod = torch.empty_like(u, memory_format=torch.contiguous_format)
+        res = torch.empty_like(lod, dtype=torch.int32)
+        off = torch.empty_like(res)
         _footprint[(u.numel() // s,)](
-            u.contiguous(), v.contiguous(), page.contiguous(), lod, self.offset, s, triton.next_power_of_2(s)
+            u.contiguous(),
+            v.contiguous(),
+            page.contiguous(),
+            lod,
+            res,
+            off,
+            self.pages,
+            self.size,
+            self.offset,
+            s,
+            triton.next_power_of_2(s),
         )
         level = lod.int()
         blend = (lod - level.float())[:, None]
-        idx = torch.stack((level, level + 1))
-        off, res = self.offsets.index_select(0, idx.flatten()).T.contiguous().view(2, *idx.shape)
+        off = torch.stack((off, off + self.pages * res * res))
+        res = torch.stack((res, (res.float() * 0.5).int()))
         x = (u - u.floor()) * res.float() - 0.5
         y = (v - v.floor()) * res.float() - 0.5
         ix, iy = x.floor(), y.floor()
@@ -86,10 +115,15 @@ class Pyramid:
         i = torch.where(ix < 0, ix + res, ix).int()
         j = torch.where(iy < 0, iy + res, iy).int()
         addr = off + (page.int() * res + j) * res + i
+        # Spread untextured samples across the blank page instead of one texel.
+        blank = torch.arange(u.numel(), dtype=torch.int32, device=u.device).view_as(u) % (
+            self.size * self.size
+        )
+        addr = torch.where(page > 0, addr, blank)
         a, b, c, d = (
             self.table.index_select(0, addr.flatten())
             .float()
-            .view(*idx.shape, 12)
+            .view(*res.shape, 12)
             .permute(0, 1, 4, 2, 3)
             .contiguous()
             .chunk(4, 2)

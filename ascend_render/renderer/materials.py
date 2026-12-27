@@ -92,17 +92,15 @@ def _occlusion(X, Y, S: tl.constexpr, B: tl.constexpr):
     row = tl.program_id(0)
     w: tl.constexpr = S + 48
     idx = tl.arange(0, B)
-    if B != S:
-        idx = tl.minimum(idx, S - 1)
     at = ((row // S) * w + row % S + 24) * w + idx + 24
-    z = tl.load(X + at)
+    z = tl.load(X + at, idx < S, 0.0)
     a = tl.full((B,), 0.0, tl.float32)
     for k in tl.static_range(3):
         r = 3 if k == 0 else 10 if k == 1 else 24
         for j in tl.static_range(4):
             off = r * (1 if j == 0 else w if j == 1 else w + 1 if j == 2 else w - 1)
-            dl = z - tl.load(X + at - off)
-            dr = z - tl.load(X + at + off)
+            dl = z - tl.load(X + at - off, idx < S, 0.0)
+            dr = z - tl.load(X + at + off, idx < S, 0.0)
             u = tl.minimum(1.0, tl.maximum(0.0, (dl + dr - 0.18) * (1.0 / (0.5 + r * 0.15))))
             v = tl.minimum(1.0, tl.maximum(0.0, 1.0 - tl.maximum(tl.abs(dl), tl.abs(dr)) * (1.0 / 35.0)))
             a += u * v
@@ -117,6 +115,11 @@ def ambient(z):
     return 1 - F.avg_pool2d(a, 5, 1, 2) * 0.058
 
 
+def _light_block(size):
+    # Keep each vector inside a single camera plane. Tile sizes are multiples of 16.
+    return 1024 if size % 32 == 0 else 256
+
+
 class Materials:
     def __init__(self, pages, room, arm, indexed=False, mip=False, lights=None):
         self.lights = lights
@@ -124,7 +127,8 @@ class Materials:
         self.shadow_share = self.light_gain = 1.0
         self.room_count, self.arm_count = len(room), len(arm)
         self.indexed = indexed
-        self.params = vec(room + arm)
+        # Align rows to 64 bytes for the NPU gather, even for repeated material IDs.
+        self.params = F.pad(vec(room + arm), (0, 6))
         self.textured = bool(pages)
         if not self.textured:
             return
@@ -201,12 +205,19 @@ class Materials:
             if shading_normal is None
             else unit(torch.where(dot(shading_normal, V) < 0, -shading_normal, shading_normal))
         )
+        block = _light_block(z.shape[-1])
         if self.lights is not None:
             mask = None
             if shadow is not None:
                 mask = torch.empty_like(z, memory_format=torch.contiguous_format)
-                _mask[(z.numel() // 256,)](
-                    N.contiguous(), cam, *visibility(P, cam, shadow, None), mask, z.shape[-1] ** 2, z.numel()
+                _mask[(z.numel() // block,)](
+                    N.contiguous(),
+                    cam,
+                    *visibility(P, cam, shadow, None),
+                    mask,
+                    z.shape[-1] ** 2,
+                    z.numel(),
+                    block,
                 )
             rgb = self.lights(P, N, rays[1], base, info, mask, poses)
             return (rgb, z[:, 0] * 0.01, info[:, 7]) if self.indexed else (rgb, z[:, 0] * 0.01)
@@ -216,9 +227,9 @@ class Materials:
             V = (-0.5 * (ray[:, :, :1, :1] + ray[:, :, -1:, -1:])).expand_as(V)
         rough = rough.clamp(0.24, 0.95)
         vis, dist, fx, fy = visibility(P, cam, shadow, self.fills) if shadow is not None else (None,) * 4
-        ao = ambient(z.clamp_max(1600.0))
+        ao = None if self.suns is not None else ambient(z.clamp_max(1600.0)).contiguous()
         rgb = torch.empty_like(P, memory_format=torch.contiguous_format)
-        _brdf[(z.numel() // 256,)](
+        _brdf[(z.numel() // block,)](
             P.contiguous(),
             N.contiguous(),
             V.contiguous(),
@@ -229,7 +240,7 @@ class Materials:
             dist,
             fx,
             fy,
-            ao.contiguous(),
+            ao,
             rgb,
             cam,
             self.sky,
@@ -239,6 +250,7 @@ class Materials:
             z.numel(),
             self.shadow_share,
             self.light_gain,
+            block,
         )
         rgb = (rgb + base * info[:, 8:9]).clamp_max(1)
         if self.indexed:
@@ -346,10 +358,10 @@ def lamp_cam(m, d, size, *, authored=False):
 
 
 @triton.jit
-def _project_light(P, CAM, FILLS, IDX, DIST, FX, FY, S: tl.constexpr, AREA: tl.constexpr):
+def _project_light(P, CAM, FILLS, IDX, DIST, FX, FY, S: tl.constexpr, AREA: tl.constexpr, B: tl.constexpr):
     # Project each camera sample once. Store fractional coordinates in FP32.
-    i = tl.program_id(0) * 256 + tl.arange(0, 256)
-    j = i + ((tl.program_id(0) * 256) // AREA) * (2 * AREA)
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    j = i + ((tl.program_id(0) * B) // AREA) * (2 * AREA)
     a = tl.load(P + j) - tl.load(CAM)
     b = tl.load(P + j + AREA) - tl.load(CAM + 1)
     c = tl.load(P + j + 2 * AREA) - tl.load(CAM + 2)
@@ -399,14 +411,19 @@ def visibility(P, cam, z, fills):
     count = P.numel() // 3
     idx = torch.empty(count, device=P.device, dtype=torch.int32)
     dist, fx, fy = torch.empty((3, count), device=P.device).unbind()
-    _project_light[(count // 256,)](P.contiguous(), cam, fills, idx, dist, fx, fy, s, P.shape[-1] ** 2)
+    block = _light_block(P.shape[-1])
+    _project_light[(count // block,)](
+        P.contiguous(), cam, fills, idx, dist, fx, fy, s, P.shape[-1] ** 2, block
+    )
     # Fetch all nine depths together. Texel centers are at i + 0.5.
     if fills is not None:
         z = torch.cat((z, worktop_visibility(cam, z, fills[10])), 0)
     # The projection margin excludes taps across the seam between maps.
     pad = F.pad(z, (1, 1, 1, 1))
     pcf = torch.stack([pad[y : y + z.shape[0], x : x + s] for y in range(3) for x in range(3)], -1)
-    hits = pcf.view(-1, 9).index_select(0, idx).T.contiguous()
+    # Pad before the gather. All nine original depth taps are retained.
+    aligned = F.pad(pcf.view(-1, 9), (0, 7))
+    hits = aligned.index_select(0, idx)[:, :9].T.contiguous()
     return hits, dist, fx, fy
 
 
@@ -418,7 +435,7 @@ def _pcf(i, nl, CAM, VIS, DIST, FX, FY, FILLS, NARROW: tl.constexpr, PIX: tl.con
         bias = 0.38 + dist / tl.load(CAM + 12) * tl.sqrt(tl.maximum(0.0, 1.0 - nl * nl)) / tl.maximum(
             0.18, nl
         )
-    v = tl.full((256,), 0.0, tl.float32)
+    v = tl.full(i.shape, 0.0, tl.float32)
     fx = tl.load(FX + i)
     fy = tl.load(FY + i)
     # Separable quadratic B-spline weights give continuous values and first derivatives.
@@ -441,10 +458,10 @@ def _pcf(i, nl, CAM, VIS, DIST, FX, FY, FILLS, NARROW: tl.constexpr, PIX: tl.con
 
 
 @triton.jit
-def _mask(N, CAM, VIS, DIST, FX, FY, OUT, AREA: tl.constexpr, PIX: tl.constexpr):
-    i = tl.program_id(0) * 256 + tl.arange(0, 256)
-    j = i + ((tl.program_id(0) * 256) // AREA) * (2 * AREA)
-    nl = tl.full((256,), 0.0, tl.float32)
+def _mask(N, CAM, VIS, DIST, FX, FY, OUT, AREA: tl.constexpr, PIX: tl.constexpr, B: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    j = i + ((tl.program_id(0) * B) // AREA) * (2 * AREA)
+    nl = tl.full(i.shape, 0.0, tl.float32)
     for ch in tl.static_range(3):
         nl -= tl.load(N + j + ch * AREA) * tl.load(CAM + 9 + ch)
     v = _pcf(i, tl.maximum(0.0, nl), CAM, VIS, DIST, FX, FY, None, True, PIX)
@@ -473,10 +490,11 @@ def _brdf(
     PIX: tl.constexpr,
     SHADOW_SHARE: tl.constexpr,
     LIGHT_GAIN: tl.constexpr,
+    B: tl.constexpr,
 ):
     # One contiguous block within a camera. Color planes share geometry and shadow.
-    i = tl.program_id(0) * 256 + tl.arange(0, 256)
-    j = i + ((tl.program_id(0) * 256) // AREA) * (2 * AREA)
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    j = i + ((tl.program_id(0) * B) // AREA) * (2 * AREA)
     x = tl.load(CAM) - tl.load(P + j)
     y = tl.load(CAM + 1) - tl.load(P + j + AREA)
     z = tl.load(CAM + 2) - tl.load(P + j + 2 * AREA)
@@ -495,7 +513,7 @@ def _brdf(
         y = -tl.load(CAM + 10)
         z = -tl.load(CAM + 11)
     if FILLS is not None:
-        bounce = tl.full((256,), 0.0, tl.float32)
+        bounce = tl.full(i.shape, 0.0, tl.float32)
         for offset in tl.static_range(0, 8, 4):
             dx = tl.load(FILLS + offset) - tl.load(P + j)
             dy = tl.load(FILLS + offset + 1) - tl.load(P + j + AREA)
@@ -515,7 +533,6 @@ def _brdf(
     nh = tl.minimum(1.0, (nv + nl) / (2.0 * vh))
     r = tl.load(ROUGH + i)
     m = tl.load(METAL + i)
-    ao = tl.load(AO + i)
     if VIS is None:
         v = 1.0
     else:
@@ -541,6 +558,7 @@ def _brdf(
             mapped = tl.load(BASE + source) * light * light
             tl.store(OUT + source, tl.minimum(1.0, mapped))
         return
+    ao = tl.load(AO + i) if AO is not None else 1.0
     k = (r + 1.0) * (r + 1.0) * 0.125
     a2 = r * r * r * r
     d = 1.0 + (a2 - 1.0) * nh * nh

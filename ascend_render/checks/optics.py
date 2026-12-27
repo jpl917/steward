@@ -5,9 +5,9 @@ from contextlib import closing
 import numpy as np
 import torch
 
+from renderer.texture import Pyramid
 from tasks import create
 from views import Cameras
-from renderer.texture import Pyramid
 
 
 @torch.no_grad()
@@ -24,7 +24,18 @@ def check():
     torch.testing.assert_close(pyramid.sample(page, u + 1, v - 1), detail)
     filtered = pyramid.sample(page, u * 16, v * 16)
     assert (filtered - 0.5).abs().max() < 0.01
-    del pyramid
+    # Non-power-of-two width, two pages and all mip transitions including 1x1.
+    dark = np.full((16, 16, 3), 51, np.uint8)
+    bright = np.full_like(dark, 204)
+    solid = Pyramid([dark, bright], bias=2.0)
+    ids = page[:, :48, :48].clone()
+    ids[:, :, 24:] = 2
+    for level in range(10):
+        uv = u[:, :48, :48] * (2.0 ** (level - 2))
+        rgb = solid.sample(ids, uv, uv.transpose(1, 2))
+        expected = (ids[:, None] * 0.6 - 0.4).expand_as(rgb)
+        torch.testing.assert_close(rgb, expected, atol=1e-6, rtol=0)
+    del solid, pyramid
     w, _ = create("grasp")
     with closing(Cameras(w, backend="t2", ss=1, temporal=False, segmentation=True)) as cams:
         view = cams.views[0]

@@ -42,13 +42,12 @@ def _edges(X, H, VALID, Y, W: tl.constexpr, B: tl.constexpr, TEMP: tl.constexpr)
     row = tl.program_id(0)
     pad: tl.constexpr = W + 2
     i = tl.arange(0, B)
-    x = tl.minimum(i, W - 1)
-    j = ((row // W) * pad + row % W + 1) * pad + 1 + x
-    center = tl.load(X + j)
-    up = tl.load(X + j - pad)
-    down = tl.load(X + j + pad)
-    left = tl.load(X + j - 1)
-    right = tl.load(X + j + 1)
+    j = ((row // W) * pad + row % W + 1) * pad + 1 + i
+    center = tl.load(X + j, i < W, 0.0)
+    up = tl.load(X + j - pad, i < W, 0.0)
+    down = tl.load(X + j + pad, i < W, 0.0)
+    left = tl.load(X + j - 1, i < W, 0.0)
+    right = tl.load(X + j + 1, i < W, 0.0)
     # A staircase has curvature on both axes. Leave straight edges and texture alone.
     kx = 2 * center - left - right
     ky = 2 * center - up - down
@@ -62,8 +61,8 @@ def _edges(X, H, VALID, Y, W: tl.constexpr, B: tl.constexpr, TEMP: tl.constexpr)
     residual = tl.minimum(0.027, tl.maximum(-0.027, 0.25 * detail * (kx + ky)))
     cur = tl.maximum(0.0, tl.minimum(1.0, center - 0.25 * mix * (kx + ky) + residual))
     if TEMP:
-        h = tl.load(H + row * W + x)
-        ok = tl.load(VALID + ((row // (W * 3)) * W + row % W) * W + x)
+        h = tl.load(H + row * W + i, i < W, 0.0)
+        ok = tl.load(VALID + ((row // (W * 3)) * W + row % W) * W + i, i < W, 0.0)
         lo = tl.minimum(center, tl.minimum(tl.minimum(left, right), tl.minimum(up, down)))
         hi = tl.maximum(center, tl.maximum(tl.maximum(left, right), tl.maximum(up, down)))
         # Clamp to this frame's cross to keep changing occlusion edges responsive.

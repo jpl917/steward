@@ -30,10 +30,14 @@ class Skybox:
             sky = pixels(m, tid)
             self.size = sky.shape[1]
             if sky.shape[0] == 6 * self.size:
-                self.faces = dev(sky.reshape(-1, 3))
+                # A uniform sky needs no direction lookup or per-pixel gather.
+                color = sky[0, 0]
+                self.faces = dev(color if np.all(sky == color) else sky.reshape(-1, 3))
             break
 
     def __call__(self, ray, rgb, valid):
+        if self.faces.ndim == 1:
+            return torch.where(valid[..., None], rgb, self.faces)
         # Undo mirrored world X, then rotate Z-up into the Y-up cubemap.
         x, y, z = -ray[:, 0], ray[:, 2], -ray[:, 1]
         ax, ay, az = x.abs(), y.abs(), z.abs()
