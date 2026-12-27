@@ -66,9 +66,14 @@ class T2:
                 a[:, 22] = (reflectivity or {}).get(id(part), 0.0)
                 attrs.append(a)
             vv, ix = np.unique(v, axis=0, return_inverse=True)
+            # Pack vertices in first-use order for the projector's 64-face reads.
+            ix = ix.ravel()[f]
+            order, first, ix = np.unique(ix, return_index=True, return_inverse=True)
+            rank = np.argsort(first)
+            vv = vv[order[rank]]
             verts.append(vv)
             owners.append(np.full(len(vv), k, np.int64))
-            faces.append(ix.ravel()[f] + total)
+            faces.append(np.argsort(rank)[ix].reshape(f.shape) + total)
             total += len(vv)
         self.table = dev(np.vstack([*attrs, np.zeros((1, attrs[0].shape[1]), np.float32)]))
         # Many adjacent rays hit the same countertop triangle. Stripe reads across
@@ -85,20 +90,21 @@ class T2:
         F = dev(np.int64(np.vstack(faces)))
         ids = dev(np.concatenate(owners))
         cc, cr, cent = chunk_spheres(V, F, ids)
-        self.scene = dict(
-            V=V,
-            Fg=F,
-            vobj=ids,
-            cc=cc.contiguous(),
-            cr=cr.contiguous(),
-            cent=cent.contiguous(),
-            ex=torch.zeros(len(F), device=V.device, dtype=torch.int8),
-        )
+        self.scene = {
+            "V": V,
+            "Fg": F,
+            "vobj": ids,
+            "cc": cc.contiguous(),
+            "cr": cr.contiguous(),
+            "cent": cent.contiguous(),
+            "ex": torch.zeros(len(F), device=V.device, dtype=torch.int8),
+        }
         f = 0.5 * size / np.tan(np.deg2rad(0.5 * m.cam_fovy[cams]))
         near = getattr(m, "near_cm", 1.2)
         self.intrinsic = dev(np.float32([[a, a, size * 0.5, size * 0.5, near, 1.0, size, size] for a in f]))
         self.cams = cams
         self.capacity = [131072, 131072, 65536]
+        self.status = torch.empty((len(cams), 1, 8), dtype=torch.int32, pin_memory=True)
         self.batch = None
 
     def matrices(self, d, *, sites=False):
@@ -137,7 +143,7 @@ class T2:
 
     def grow(self):
         # Status is available after graph completion. Re-record the same input if capacity ran out.
-        status = self.batch.summary.cpu().numpy()[:, 0]
+        status = self.status.numpy()[:, 0]
         required = status[:, :3].max(0)
         if (required > self.capacity).any():
             self.capacity = [
@@ -153,21 +159,29 @@ class T2:
             self.batch.close()
             self.batch = None
 
-    def _hits(self, p, camera=None):
+    def _hits(self, p, camera=None, crop=None):
         b = self.batch
         # Use the upstream batch's bound buffers and operations. launch() would read back
         # status mid-graph, so defer that synchronization until Cameras.finish().
         b._in_poses.copy_(p[: len(self.ids)])
         b._in_wfc.copy_(p[len(self.ids) :] if camera is None else camera)
-        for op in b._ops:
+        ops = b._ops
+        if crop is not None:
+            # Only the chunk frustum uses the crop. Projection still uses the full image.
+            b._in_cameras.copy_(crop)
+            for op in ops[:2]:
+                op.launch()
+            b._in_cameras.copy_(self.intrinsic)
+            ops = ops[2:]
+        for op in ops:
             op.launch()
         s = self.size
         tri = b.triangle.reshape(-1).clamp(0, self.miss) + self.offset
         z = b.depth.int().view(torch.float32).view(-1, 1, s, s)
         return tri, z
 
-    def flat_draw(self, p, camera=None):
-        tri, z = self._hits(p, camera)
+    def flat_draw(self, p, camera=None, crop=None):
+        tri, z = self._hits(p, camera, crop)
         attr = (
             self.table.index_select(0, tri).T.contiguous().view(self.table.shape[1], -1, self.size, self.size)
         )

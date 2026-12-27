@@ -199,8 +199,8 @@ class View:
         self.graph.replay()
 
     def finish(self, balance):
-        self.stream.synchronize()
         if not self.fusion:
+            self.stream.synchronize()
             if balance:
                 self.render.rebalance()
             return
@@ -208,11 +208,16 @@ class View:
         passes = self.layers.passes
         if self.sites and self.sites.scene:
             passes = [*passes, self.sites.scene]
-        while any(renderer.grow() for renderer in passes):
+        while True:
+            # Queue all status reads on the render stream before the single frame fence.
+            for renderer in passes:
+                renderer.status.copy_(renderer.batch.summary, non_blocking=True)
+            self.stream.synchronize()
+            if not any(renderer.grow() for renderer in passes):
+                return
             self.graph.reset()
             self._record()
             self.graph.replay()
-            self.stream.synchronize()
 
     def close(self):
         self.stream.synchronize()

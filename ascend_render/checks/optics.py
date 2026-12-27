@@ -1,6 +1,7 @@
 """Check the texture pyramid and optical layers on a real NPU scene."""
 
 from contextlib import closing
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -44,6 +45,10 @@ def check():
         with torch.npu.stream(view.stream):
             full, depth, seg = view.draw()
             mirror = layers.mirror
+            # The receiver crop must preserve the entire reflection filter footprint.
+            with patch.object(layers, "_crop", return_value=None):
+                reference, _, _ = view.draw()
+            torch.testing.assert_close(full, reference, rtol=0, atol=0)
             layers.mirror = None
             try:
                 matte, z, ids = view.draw()

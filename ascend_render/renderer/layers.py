@@ -82,9 +82,14 @@ class Layers:
                         reflectivity[id(part)] = float(m.mat_reflectance[mid])
                     if delta.max() <= 0.01:
                         continue
-                elif studio and m.geom_type[g] == mj.mjtGeom.mjGEOM_BOX and np.allclose(m.geom_pos[g], 0):
-                    if m.body_jntnum[b] == 1 and m.jnt_type[m.body_jntadr[b]] == mj.mjtJoint.mjJNT_FREE:
-                        boxes.append(g)
+                elif (
+                    studio
+                    and m.geom_type[g] == mj.mjtGeom.mjGEOM_BOX
+                    and np.allclose(m.geom_pos[g], 0)
+                    and m.body_jntnum[b] == 1
+                    and m.jnt_type[m.body_jntadr[b]] == mj.mjtJoint.mjJNT_FREE
+                ):
+                    boxes.append(g)
                 targets.append(part)
                 colors.append([*mat(m, g)[:3], 1.0])
             if targets and any(reflectivity.values()):
@@ -97,6 +102,7 @@ class Layers:
                     )
                     self.absorb = dev(np.float32([1 - mat(m, g)[:3] for g in boxes])).view(1, -1, 3, 1, 1)
                 self.mirror = T2(targets, max(32, size // scale * 16), cams, m, ids=ids, flat=colors)
+                self.axis = dev((np.arange(size, dtype=np.float32) + 0.5) * (self.mirror.size / size))
                 self.normal = dev(np.float32(n)).view(1, 3, 1, 1)
                 self.offset = float(p @ n)
                 matrix = np.eye(4)
@@ -107,16 +113,46 @@ class Layers:
         self.main = T2(opaque, size, cams, m, ids=ids, reflectivity=reflectivity)
         self.passes = [r for r in (self.main, self.glass, self.mirror) if r is not None]
 
+    def _crop(self, mask):
+        # The mirror image is reversed in X. Allow two texels for the box filter
+        # and one more for bilinear upsampling, in reflection pixels.
+        size = self.mirror.size
+        pad = 1 if self.polished else 3
+        mask = mask[:, 0].float()
+        x, y = mask.amax(1), mask.amax(2)
+
+        def edge(active, coord):
+            return ((active * coord).amax(1) + pad).clamp_max(size)
+
+        left, right = edge(x, self.axis), edge(x, size - self.axis)
+        top, bottom = edge(y, size - self.axis), edge(y, self.axis)
+        fx, fy, _, _, near, cull, _, _ = self.mirror.intrinsic.unbind(1)
+        return torch.stack(
+            (
+                fx,
+                fy,
+                left - size / 2,
+                top - size / 2,
+                near,
+                cull,
+                (left + right - size).clamp_min(1),
+                (top + bottom - size).clamp_min(1),
+            ),
+            1,
+        )
+
     def reflect(self, rgb, depth, p, eye, ray, reflectivity):
         if self.mirror is not None:
             count = len(eye)
             # Mirror camera to world, then compensate the reversed winding and image X.
             pose = p[-count:].view(-1, 4, 4)
             mirrored = (self.matrix @ pose) * self.flip
-            tint, z = self.mirror.flat_draw(p, mirrored.reshape(-1, 16))
             plane_dist = (eye * self.normal).sum(1, True) - self.offset
             cosine = -(ray * self.normal).sum(1, True)
             on_top = (plane_dist - cosine * depth[:, None] * 100).abs() < 0.025
+            valid = on_top & (plane_dist > 0) & (cosine > 0)
+            crop = self._crop(valid & (reflectivity[:, None] > 0)) if self.mirror.miss > 100000 else None
+            tint, z = self.mirror.flat_draw(p, mirrored.reshape(-1, 16), crop)
             # Reject samples between the reflected eye and the plane before filtering.
             low = F.interpolate(cosine, size=z.shape[-2:], mode="bilinear", align_corners=False)
             z = z.flip(-1)
@@ -125,7 +161,6 @@ class Layers:
             if not self.polished:
                 reflected = F.avg_pool2d(reflected, 5, 1, 2, count_include_pad=False)
             reflected = F.interpolate(reflected, size=depth.shape[-2:], mode="bilinear", align_corners=False)
-            valid = on_top & (plane_dist > 0) & (cosine > 0)
             weight = valid.float() * reflectivity[:, None]
             rgb = (
                 rgb + (reflected[:, :3] * (0.92 if self.polished else 0.62) - rgb * reflected[:, 3:]) * weight

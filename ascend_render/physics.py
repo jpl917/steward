@@ -105,6 +105,8 @@ def optimize(w, sleep=True):
     if w._pandaomron_drive is not None:
         raise ValueError("Install before first action")
     if sleep:
+        # Skip MuJoCo BVH debug overlays. The NPU renderer never reads bvh_active.
+        w.model.vis.global_.bvactive = 0
         w.model.opt.enableflags |= int(mj.mjtEnableBit.mjENBL_SLEEP)
         w.model.opt.sleep_tolerance = 0.0001
     ini = w._imported_model.initial
