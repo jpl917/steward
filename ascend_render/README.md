@@ -118,6 +118,8 @@ run_render benchmark.py --backend t2 --ss 1 --sites --segmentation --host --pipe
 - 同一张 RGB 或 RGBA 贴图只上传一次。每个几何体独立保存颜色、高光、光泽、自发光和实例 ID。RGBA 贴图使用颜色通道，透明度仍取几何体或材质的 alpha。
 - 模型提供灯光时，读取头灯、平行光、点光和聚光的颜色、方向、衰减与锥角。随刚体运动的灯光使用当前帧位姿。默认允许投影，最多为一盏声明投影的固定灯生成阴影。全部灯光关闭投影时不额外造影。天空盒只显示在背景，不参与环境照明。
 - 常规场景将粗糙度和金属度近似为高光宽度和强度。保留原有 ALOHA 三平行光快速路径和带 `ascend_key` 的专用布光。无灯且仅有默认头灯时沿用 PBR 回退。导入时已丢失的原始材质、光照和背景无法由渲染后端恢复。
+- T2 对只有世界刚体、带贴图和网格、无灯且使用默认头灯和无天空盒的导入场景，按像素覆盖范围过滤纹理，减弱投影，并用可见地面颜色或浅灰色填充背景。盒体的 `texuniform` 按各面的实际尺寸平铺。
+- 可选任务分割用 `Cameras(w, segmentation="task")` 或 `renderer.enable_segmentation_rendering(task=True)`。输出单通道 int32，未命中为 -1，固定布景和名称以 `robot` 开头的机械臂根节点下的连杆为 0。其余按运动树根刚体 ID 分组，平移关节和 `gripper` 子树独立标记。ID 只在当前模型内有效。默认分割仍返回 MuJoCo 对象 ID 和类型。
 - 使用 `run_render -m checks.appearance` 检查共享贴图、移动灯光、背景颜色和实例 ID。
 
 对照 LIBERO-Spatial 黑碗放盘示范时，用 `Cameras(w, size=128, ss=1, backend="t2", temporal=False)` 逐状态回放。该文件的 `data/demo_0/obs` 第 i 张图需上下翻转，与 `states[i+1]` 配对。仅主视和腕部有原图，侧视只参与三路渲染。其他轨迹需核对各自的分辨率和状态偏移。

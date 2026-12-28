@@ -35,6 +35,13 @@ class Skybox:
                 self.faces = dev(color if np.all(sky == color) else sky.reshape(-1, 3))
             break
 
+    def studio(self, m):
+        from .assets import mat, visible
+
+        floor = next((i for i in visible(m) if m.geom_type[i] == mj.mjtGeom.mjGEOM_PLANE.value), None)
+        color = mat(m, floor)[:3] if floor is not None else np.full(3, 0.9)
+        self.faces = dev(np.uint8(color.clip(0, 1) * 255))
+
     def __call__(self, ray, rgb, valid):
         if self.faces.ndim == 1:
             return torch.where(valid[..., None], rgb, self.faces)

@@ -4,7 +4,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .assets import build
+from .assets import build, task_labels
 from .lighting import Skybox, unit
 from .materials import Materials, lamp_cam, to_world
 from .resolve import History, resolve
@@ -16,6 +16,10 @@ class View:
 
     def __init__(self, w, cams, size, ss, segmentation, backend, temporal, sites=False, shadows=True):
         self.m, self.cams, self.ss = w.model, cams, ss
+        self.task = None
+        if segmentation == "task":
+            self.task = dev(np.r_[-1, task_labels(self.m)].astype(np.int32))
+            segmentation = "body"
         self.body_ids = segmentation == "body"
         self.fusion = backend == "t2"
         self.skybox = Skybox(self.m)
@@ -25,7 +29,14 @@ class View:
         self.robot, self.room, pages, room, arm, self.casters, fixed = build(
             self.m, segmentation, self.fusion, lookup, shadows=shadows, authored=lights is not None
         )
-        self.mat = Materials(pages, room, arm, segmentation, mip=self.fusion, lights=lights)
+        # Flattened imports often retain textured meshes but no environment.
+        unlit = not self.m.nlight and lights is None and self.skybox.faces is None
+        flat = self.fusion and unlit and self.m.nbody == 1 and self.m.nmesh > 0 and bool(pages)
+        if flat:
+            self.skybox.studio(self.m)
+            share = 0.45
+        bias = 0.0 if lights or flat else -1.30
+        self.mat = Materials(pages, room, arm, segmentation, bias if self.fusion else None, lights)
         self.mat.shadow_share, self.mat.light_gain, self.mat.fills, self.mat.suns = share, gain, fills, suns
         self.moving_lights = lights is not None and lights.moving
         if self.fusion:
@@ -170,6 +181,8 @@ class View:
             return result
         geom = torch.where(valid, label[0], -1.0).int()
         if self.body_ids:
+            if self.task is not None:
+                geom = self.task.index_select(0, geom.flatten() + 1).view_as(geom)
             return (*result, geom)
         kind = torch.where(geom >= 0, 5, -1).int()
         if self.sites:

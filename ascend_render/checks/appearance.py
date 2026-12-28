@@ -78,6 +78,14 @@ def check():
             assert ids[0, 0, 0] == -1
             np.testing.assert_allclose(rgb[0, 0], [102, 76, 51], atol=2)
             frames.append(rgb[64, [36, 92]].astype(float))
+        # Task labels merge static scenery without changing MuJoCo's default IDs.
+        r.enable_segmentation_rendering(task=True)
+        task = r.render()
+        assert task.shape == (128, 128) and task[0, 0] == -1
+        np.testing.assert_array_equal(task[64, [36, 92]], [0, 0])
+        r.enable_segmentation_rendering()
+        np.testing.assert_array_equal(r.render(), ids)
+        r.disable_segmentation_rendering()
         # Lighting changes between episodes must invalidate the cached shading.
         model.light_diffuse[0] = 0
         r.update_scene(d, camera="cam")

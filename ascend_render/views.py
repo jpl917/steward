@@ -11,7 +11,8 @@ class Cameras:
     """Synchronized RGB-D, optionally with int32 MuJoCo geom pairs or body IDs.
 
     With segmentation=True returns (rgb, depth_m, [objid,objtype]) per device.
-    With segmentation="body" the third tensor contains body IDs only. Background
+    With segmentation="body" the third tensor contains body IDs only.
+    With segmentation="task" static scenery and the robot arm share ID 0. Background
     is -1. For T2 ss=1, temporal=False disables motion history for independent frames.
     sites=True includes visible markers as (site_id, 6) or their parent body IDs.
     Both backends cast shadows by default. Set shadows=False to disable them.
@@ -32,8 +33,8 @@ class Cameras:
         sites=False,
         shadows=True,
     ):
-        if segmentation not in (False, True, "body"):
-            raise ValueError("segmentation must be False, True or body")
+        if segmentation not in (False, True, "body", "task"):
+            raise ValueError("segmentation must be False, True, body or task")
         if backend not in ("strip", "t2"):
             raise ValueError(backend)
         if devices not in (1, 3) or devices > torch.npu.device_count():

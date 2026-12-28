@@ -121,7 +121,7 @@ def _light_block(size):
 
 
 class Materials:
-    def __init__(self, pages, room, arm, indexed=False, mip=False, lights=None):
+    def __init__(self, pages, room, arm, indexed=False, mip_bias=None, lights=None):
         self.lights = lights
         self.fills = self.suns = None
         self.shadow_share = self.light_gain = 1.0
@@ -133,8 +133,8 @@ class Materials:
         if not self.textured:
             return
         self.pyramid = None
-        if mip:
-            self.pyramid = Pyramid(pages, bias=0.0) if lights else Pyramid(pages)
+        if mip_bias is not None:
+            self.pyramid = Pyramid(pages, bias=mip_bias)
             return
         self.size = 512
         s = self.size

@@ -19,9 +19,29 @@ def arm(m, i):
     return n.startswith(("robot0_link", "gripper0_")) and n != "robot0_link0"
 
 
+def task_labels(m):
+    """Group rigid parts by articulated object, keeping drawers and grippers separate."""
+    roots = m.body_rootid
+    labels = np.where(np.isin(roots, roots[m.jnt_bodyid]), roots, 0)
+    for i in range(1, m.nbody):
+        name = m.body(i).name.lower()
+        parent = m.body_parentid[i]
+        if name.startswith("gripper"):
+            labels[i] = labels[parent] if m.body(parent).name.lower().startswith("gripper") else i
+        elif m.body(roots[i]).name.lower().startswith("robot"):
+            labels[i] = 0
+        elif m.body_jntnum[i] and m.jnt_type[m.body_jntadr[i]] == mj.mjtJoint.mjJNT_SLIDE.value:
+            labels[i] = i
+        elif parent:
+            labels[i] = labels[parent]
+    return labels
+
+
 def geometry(m, i):
     k = m.geom_dataid[i]
     if m.geom_type[i] == mj.mjtGeom.mjGEOM_BOX:
+        mid = m.geom_matid[i]
+        uniform = mid >= 0 and m.mat_texuniform[mid]
         v = []
         n = []
         tex = []
@@ -37,7 +57,8 @@ def geometry(m, i):
                     p[c] = y * sign
                     v.append(p * m.geom_size[i])
                     n.append(np.eye(3)[a] * sign)
-                    tex.append([0.5 + 0.5 * x, 0.5 + 0.5 * y * sign])
+                    # Uniform tiling uses metres along each face, just like a plane.
+                    tex.append(v[-1][[b, c]] if uniform else [0.5 + 0.5 * x, 0.5 + 0.5 * y * sign])
                 f.extend([[start, start + 1, start + 2], [start, start + 2, start + 3]])
         return np.array(v), np.array(n), np.array(tex), np.array(f)
     if m.geom_type[i] != mj.mjtGeom.mjGEOM_MESH:
@@ -231,7 +252,7 @@ def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True, authored
         else:
             if m.geom_type[i] == mj.mjtGeom.mjGEOM_BOX and mid >= 0:
                 if authored:
-                    uv[:, 1] = 1 - uv[:, 1]
+                    uv[:, 1] = (0 if m.mat_texuniform[mid] else 1) - uv[:, 1]
                 uv = uv * m.mat_texrepeat[mid]
             room = np.full(len(v), slot)
             c = np.column_stack([uv, room, np.full(len(v), -1.0)])

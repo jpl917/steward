@@ -43,6 +43,14 @@ class AscendRenderer(TexNpuRenderer):
             raise ValueError(f"NPU_DEVICE={card} is outside ASCEND_RT_VISIBLE_DEVICES={visible}")
         self._device = cards.index(card) if cards else int(card)
         self._view = None
+        self._segmentation = True
+
+    def enable_segmentation_rendering(self, *, task=False):
+        mode = "task" if task else True
+        if mode != self._segmentation:
+            self._segmentation = mode
+            self._buffers = self._key = None
+        super().enable_segmentation_rendering()
 
     @torch.no_grad()
     def _render_all(self):
@@ -110,7 +118,7 @@ class AscendRenderer(TexNpuRenderer):
                 world = SimpleNamespace(model=model, data=data)
                 with torch.npu.stream(torch.npu.Stream()):
                     self._view = View(
-                        world, [m.ncam], size, 1, segmentation=True, backend="t2", temporal=False, sites=True
+                        world, [m.ncam], size, 1, self._segmentation, backend="t2", temporal=False, sites=True
                     )
                 self._key = key
             view = self._view
@@ -123,7 +131,7 @@ class AscendRenderer(TexNpuRenderer):
                 visible = depth < far if view.skybox.faces is not None else valid
                 rgb = torch.where(visible[..., None], rgb, 0)
                 depth = torch.where(valid, depth, far)
-                ids = torch.where(valid[..., None], ids, -1)
+                ids = torch.where(valid if ids.ndim == 2 else valid[..., None], ids, -1)
                 return rgb.cpu().numpy(), depth.cpu().numpy(), ids.cpu().numpy()
 
     def _release(self):
