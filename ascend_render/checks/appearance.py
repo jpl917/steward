@@ -6,7 +6,40 @@ import numpy as np
 from renderer.world import AscendRenderer
 
 
+def check_clipping():
+    # In a 10 m scene the default frustum clips a grasp 7 cm from the camera.
+    model = mj.MjModel.from_xml_string("""
+    <mujoco>
+      <statistic extent="10"/>
+      <worldbody>
+        <camera name="wrist"/>
+        <geom type="box" size=".02 .02 .005" pos="0 0 -.075" rgba="1 0 0 1"/>
+        <geom type="box" size="1 1 .01" pos="0 0 -.51" rgba="0 1 0 1"/>
+      </worldbody>
+    </mujoco>
+    """)
+    data = mj.MjData(model)
+    mj.mj_forward(model, data)
+    default = model.vis.map.znear
+    with AscendRenderer(model, 96, 128) as r:
+        # Changing the sensor clip plane must also refresh the cached graph.
+        for ratio, expected_id, distance in [(default, 0, 0.07), (0.008, 1, 0.5), (default, 0, 0.07)]:
+            model.vis.map.znear = ratio
+            original = model.vis.map.znear
+            r.update_scene(data, camera="wrist")
+            r.enable_depth_rendering()
+            depth = r.render()
+            r.disable_depth_rendering()
+            r.enable_segmentation_rendering()
+            ids = r.render()
+            r.disable_segmentation_rendering()
+            assert model.vis.map.znear == original
+            assert ids[48, 64, 0] == expected_id
+            np.testing.assert_allclose(depth[48, 64], distance, atol=1e-5)
+
+
 def check():
+    check_clipping()
     model = mj.MjModel.from_xml_string("""
     <mujoco>
       <visual><headlight active="0"/></visual>

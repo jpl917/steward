@@ -109,6 +109,8 @@ run_render benchmark.py --backend t2 --ss 1 --sites --segmentation --host --pipe
 | LIBERO-Spatial · 黑碗放盘 demo_0 | 128×128，HDF5 中的 agentview_rgb 与 eye_in_hand_rgb | 两路记录视角，另加模型中的 sideview |
 | RoboTwin 2.0 · 方块排序 episode0 | 320×240，HDF5 中的四路 RGB | 头部、左腕、右腕，未用前视 |
 
+通过 `STEWARD_RENDER_BACKEND=ascend_render` 渲染时，如果近裁剪距离等于 MuJoCo 默认的场景尺度（`model.stat.extent`）的 1%，后端将它限制在 1.2 cm 以内，避免腕部相机裁掉夹持物体。这个判断适用于所有视角，显式指定相同数值时也会生效。其他近裁剪值和远裁剪值保持不变。后端只调整渲染参数，不改写模型或相机内参。
+
 ### 场景材质和灯光
 
 设置 `STEWARD_RENDER_BACKEND=ascend_render` 后，World 和使用同一入口的基准从当前 MuJoCo 模型读取外观，无需改写示范或指定数据集名称。`Cameras(backend="t2")` 使用相同的着色路径。

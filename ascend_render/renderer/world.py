@@ -1,5 +1,6 @@
 """Steward World camera adapter for the fused Ascend renderer."""
 
+import math
 import os
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ import torch
 from steward_npu.renderer_tex.scene_export import camera_from_scene, dynamic_signature
 from steward_npu.renderer_tex.tex_renderer import TexNpuRenderer
 
+from . import DEFAULT_NEAR_CM
 from .view import View
 
 
@@ -46,6 +48,10 @@ class AscendRenderer(TexNpuRenderer):
     def _render_all(self):
         m, d = self.model, self._data
         (fx, fy, cx, cy), pose, near, far = camera_from_scene(self.scene, self.width, self.height)
+        # MuJoCo's default near plane (1% of scene extent) can cut through a wrist grasp.
+        # Apply the batch renderer's cap after recovering the intrinsics from the frustum.
+        if math.isclose(near, 0.01 * m.stat.extent, rel_tol=1e-6):
+            near = min(near, DEFAULT_NEAR_CM / 100)
         if not np.isclose(fx, fy, rtol=1e-4):
             raise ValueError("ascend_render requires square camera pixels")
         # Pad the sensor to a square tile grid, preserving focal length in pixels.
