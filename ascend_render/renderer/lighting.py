@@ -94,13 +94,18 @@ class SceneLights:
         axis = d.light_xdir[self.ids] * [1, -1, -1]
         return np.float32(np.stack([pos, axis], axis=1))
 
-    def __call__(self, p, n, ray, base, info, shadow, poses):
-        view = -0.5 * (ray[:, :, :1, :1] + ray[:, :, -1:, -1:])
-        nv = dot(n, view).clamp(0, 1)
+    def __call__(self, p, n, rays, base, info, shadow, poses):
+        # The headlight is parallel to the optical axis, but specular uses the local view.
+        _, ray, view = rays
+        head = -0.5 * (ray[:, :, :1, :1] + ray[:, :, -1:, -1:])
+        nv = dot(n, head).clamp(0, 1)
+        nh = dot(n, unit(view + head)).clamp(0, 1)
+        color = base.sqrt()
         specular, power = info[:, :2].split(1, 1)
         emission, base_diffuse = info[:, 8:10].split(1, 1)
         ambient, diffuse, gloss = self.head
-        light = ambient + emission + diffuse * nv * base_diffuse + specular * gloss * nv.pow(power)
+        light = color * (ambient + emission + diffuse * nv * base_diffuse)
+        light = light + torch.where(nv > 0, specular * gloss * nh.pow(power), 0.0)
         transforms = poses if self.moving else self.fixed
         for k, (i, kind, colors, cut, exponent, attenuation) in enumerate(self.lamps):
             ambient, diffuse, gloss = colors
@@ -120,8 +125,8 @@ class SceneLights:
                     gain = gain * torch.where(cone >= cut, cone.clamp_min(0).pow(exponent), 0.0)
             nl = dot(n, direction)
             nh = dot(n, unit(direction + view)).clamp(0, 1)
-            direct = diffuse * nl * base_diffuse + specular * gloss * nh.pow(power)
+            direct = color * diffuse * nl * base_diffuse + specular * gloss * nh.pow(power)
             if i == self.key and shadow is not None:
                 direct = direct * shadow
-            light = light + gain * (ambient + torch.where(nl > 0, direct, 0.0))
-        return base * light.clamp(0, 1).square()
+            light = light + gain * (color * ambient + torch.where(nl > 0, direct, 0.0))
+        return light.clamp(0, 1).square()

@@ -33,7 +33,7 @@ def plane(m, d, geoms):
 class Layers:
     """Use the same body transforms and optics as the main camera. No recursive reflections."""
 
-    def __init__(self, m, d, parts, lookup, cams, size, segmentation, *, studio=False):
+    def __init__(self, m, d, parts, lookup, cams, size, segmentation, *, studio=False, suns=None):
         ids = sorted({part[0] for part in parts})
         opaque = []
         self.glass = self.mirror = None
@@ -110,7 +110,7 @@ class Layers:
                 matrix[:3, 3] = 2 * self.offset * n
                 self.matrix = dev(np.float32(matrix))
                 self.flip = dev(np.float32([-1, 1, 1, 1]))
-        self.main = T2(opaque, size, cams, m, ids=ids, reflectivity=reflectivity)
+        self.main = T2(opaque, size, cams, m, ids=ids, reflectivity=reflectivity, suns=suns)
         self.passes = [r for r in (self.main, self.glass, self.mirror) if r is not None]
 
     def _crop(self, mask):

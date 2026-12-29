@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from . import DEFAULT_NEAR_CM, ROOT
+from .lighting import unit
 from .strip import dev
 
 sys.path.insert(0, str(ROOT.parent / "steward/npu/ascendsim/common/npu_ascriptor_t2/src_tree/src"))
@@ -15,7 +16,7 @@ from proxy2real_render.ascrip_kernels.stage02_chunk_cull.reference import chunk_
 from proxy2real_render.custom_op.batch import DeviceBatchFrame
 
 
-def attributes(v, f, attr, body, slot):
+def attributes(v, f, attr, body, slot, bary=False):
     # Affine interpolation in body space. P comes from the visible depth along each ray.
     a, b, c = v[f].transpose(1, 0, 2)
     u, w = b - a, c - a
@@ -27,6 +28,10 @@ def attributes(v, f, attr, body, slot):
     out = np.zeros((len(f), 24), np.float32)
     out[:, :15] = mat.reshape(-1, 15)
     out[:, 15:20] = p - np.einsum("ijk,ik->ij", mat, a)
+    if bary:
+        # Untextured directional rigs can use the UV lanes for barycentric weights.
+        out[:, :6] = np.column_stack((du, dw))
+        out[:, 15:17] = -np.column_stack(((du * a).sum(1), (dw * a).sum(1)))
     out[:, 20] = body
     out[:, 21] = slot
     return out
@@ -44,11 +49,13 @@ def morton(v, f):
 
 
 class T2:
-    def __init__(self, parts, size, cams, m, *, ids=None, flat=None, reflectivity=None):
+    def __init__(self, parts, size, cams, m, *, ids=None, flat=None, reflectivity=None, suns=None):
         self.size = size
         self.ids = ids or sorted({g[0] for g in parts})
         verts, faces, owners, attrs = [], [], [], []
-        total = 0
+        self.suns = suns
+        corners, indices = [], []
+        total = count = 0
         for i, part in enumerate(parts):
             body, v, n, c, f = part
             k = self.ids.index(body)
@@ -62,8 +69,12 @@ class T2:
             else:
                 slot = c[0, 3]
                 values = np.column_stack((c[:, :2], n))
-                a = attributes(v, f, values, k, -slot if slot > 0 else c[f[:, 0], 2])
+                a = attributes(v, f, values, k, -slot if slot > 0 else c[f[:, 0], 2], suns is not None)
                 a[:, 22] = (reflectivity or {}).get(id(part), 0.0)
+                if suns is not None:
+                    corners.append(np.column_stack((v, n, np.full(len(v), k))))
+                    indices.append(f + count)
+                    count += len(v)
                 attrs.append(a)
             vv, ix = np.unique(v, axis=0, return_inverse=True)
             # Pack vertices in first-use order for the projector's 64-face reads.
@@ -75,16 +86,23 @@ class T2:
             owners.append(np.full(len(vv), k, np.int64))
             faces.append(np.argsort(rank)[ix].reshape(f.shape) + total)
             total += len(vv)
+        if suns is not None:
+            self.vertices = dev(np.vstack(corners).astype("f"))
+            self.indices = dev(np.vstack(indices).astype("i").ravel())
         self.table = dev(np.vstack([*attrs, np.zeros((1, attrs[0].shape[1]), np.float32)]))
         # Many adjacent rays hit the same countertop triangle. Stripe reads across
         # identical table copies to avoid serializing a hot HBM address on 910B3.
         self.miss = len(self.table) - 1
         budget, limit = (64, 32) if flat is not None else (640, 16)
         copies = max(1, min(limit, (budget << 20) // (4 * self.table.numel())))
+        if suns is not None:
+            # Limit replicated per-view highlight rows to 96 MiB when possible.
+            copies = min(copies, max(1, (96 << 20) // (64 * len(cams) * len(self.table))))
         pixels = len(cams) * size * size
         self.offset = (torch.arange(pixels, dtype=torch.int32, device=self.table.device) % copies) * len(
             self.table
         )
+        self.copies = copies
         self.table = self.table.repeat(copies, 1)
         V = dev(np.float32(np.vstack(verts)))
         F = dev(np.int64(np.vstack(faces)))
@@ -187,6 +205,34 @@ class T2:
         )
         return attr.transpose(0, 1), z
 
+    def highlights(self, p, eye, ray, face, u, v):
+        """Interpolate the headlight and three directional lobes from the original corners."""
+
+        verts = self.vertices
+        pose = p.index_select(0, verts[:, 6].int()).view(-1, 4, 4)[:, :3]
+
+        def world(a):
+            return (pose[:, :, :3] * a[:, None]).sum(2).T[None, :, :, None]
+
+        pos = world(verts[:, :3]) + pose[:, :, 3].T[None, :, :, None]
+        n = unit(world(verts[:, 3:6]))
+        view = unit(eye - pos)
+        head = -0.5 * (ray[:, :, :1, :1] + ray[:, :, -1:, -1:])
+        lights = self.suns[6:24].view(3, 6)[:, :3].T[None, :, None, :]
+        ld = torch.cat((head, lights.expand(len(eye), -1, -1, -1)), 3)
+        h = unit(view + ld)
+        shine = torch.where((n * ld).sum(1) > 0, (n * h).sum(1).clamp(0, 1).pow(64), 0.0)
+        # One aligned row per face, plus a zero row for misses. Reuse the striped hit indices.
+        values = shine.index_select(1, self.indices).reshape(len(eye), self.miss, 12)
+        values = torch.nn.functional.pad(values, (0, 4, 0, 1))
+        values = values.repeat(1, self.copies, 1).reshape(-1, 16)
+        if len(eye) > 1:
+            camera = torch.arange(len(eye), device=p.device, dtype=torch.int32)
+            face = face.view(len(eye), -1) + camera[:, None] * len(self.table)
+        data = values.index_select(0, face.flatten()).T.contiguous().view(16, *u.shape)
+        a, b, c, _ = data.split(4)
+        return (a + (b - a) * u + (c - a) * v).transpose(0, 1).contiguous()
+
     def draw(self, p, eye, ray):
         tri, z = self._hits(p)
         s = self.size
@@ -199,9 +245,10 @@ class T2:
             a[i * 3] * u + a[i * 3 + 1] * v + a[i * 3 + 2] * w + a[i + 15] for i in range(5)
         ]
         nx, ny, nz = [r[i] * local_x + r[i + 1] * local_y + r[i + 2] * local_z for i in (0, 4, 8)]
+        highlights = self.highlights(p, eye, ray, tri, su, sv) if self.suns is not None else None
         slot = a[21]
         arm = slot < 0
         depth = z[:, 0]
         fg = torch.stack((-4 * slot, ny, nz, torch.where(arm, depth, 1.0e10)), 1)
         room = torch.stack((su, sv, slot, torch.where(arm, 1.0e10, depth)), 1)
-        return fg, room, (a[20], u, v, w), torch.stack((nx, ny, nz), 1), a[22]
+        return fg, room, (a[20], u, v, w), torch.stack((nx, ny, nz), 1), a[22], highlights

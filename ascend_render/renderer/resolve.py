@@ -38,7 +38,7 @@ class History:
 
 
 @triton.jit
-def _edges(X, H, VALID, Y, W: tl.constexpr, B: tl.constexpr, TEMP: tl.constexpr):
+def _edges(X, H, VALID, Y, W: tl.constexpr, B: tl.constexpr, TEMP: tl.constexpr, SMOOTH: tl.constexpr):
     row = tl.program_id(0)
     pad: tl.constexpr = W + 2
     i = tl.arange(0, B)
@@ -52,14 +52,18 @@ def _edges(X, H, VALID, Y, W: tl.constexpr, B: tl.constexpr, TEMP: tl.constexpr)
     kx = 2 * center - left - right
     ky = 2 * center - up - down
     corner = tl.minimum(tl.abs(kx), tl.abs(ky))
-    mix = tl.minimum(0.32, tl.maximum(0.0, (corner - 0.048) * 2.65))
-    # Recover low-contrast texture detail and avoid boosting silhouettes.
-    span = tl.maximum(tl.maximum(left, right), tl.maximum(up, down)) - tl.minimum(
-        tl.minimum(left, right), tl.minimum(up, down)
-    )
-    detail = tl.maximum(0.0, 1.0 - 3.4 * span) * 0.72
-    residual = tl.minimum(0.027, tl.maximum(-0.027, 0.25 * detail * (kx + ky)))
-    cur = tl.maximum(0.0, tl.minimum(1.0, center - 0.25 * mix * (kx + ky) + residual))
+    # Single-frame MJCF lighting needs edge coverage without the texture sharpening pass.
+    if SMOOTH and not TEMP:
+        cur = center - tl.minimum(0.10, 0.025 + corner * 1.5) * (kx + ky)
+    else:
+        mix = tl.minimum(0.32, tl.maximum(0.0, (corner - 0.048) * 2.65))
+        # Recover low-contrast texture detail and avoid boosting silhouettes.
+        span = tl.maximum(tl.maximum(left, right), tl.maximum(up, down)) - tl.minimum(
+            tl.minimum(left, right), tl.minimum(up, down)
+        )
+        detail = tl.maximum(0.0, 1.0 - 3.4 * span) * 0.72
+        residual = tl.minimum(0.027, tl.maximum(-0.027, 0.25 * detail * (kx + ky)))
+        cur = tl.maximum(0.0, tl.minimum(1.0, center - 0.25 * mix * (kx + ky) + residual))
     if TEMP:
         h = tl.load(H + row * W + i, i < W, 0.0)
         ok = tl.load(VALID + ((row // (W * 3)) * W + row % W) * W + i, i < W, 0.0)
@@ -72,7 +76,7 @@ def _edges(X, H, VALID, Y, W: tl.constexpr, B: tl.constexpr, TEMP: tl.constexpr)
     tl.store(Y + row * W + i, cur, i < W)
 
 
-def resolve(rgb, last=None, valid=None):
+def resolve(rgb, last=None, valid=None, *, smooth=False):
     s = rgb.shape[-1]
     out = torch.empty_like(rgb)
     padded = F.pad(rgb, (1, 1, 1, 1), mode="replicate").contiguous()
@@ -84,5 +88,6 @@ def resolve(rgb, last=None, valid=None):
         s,
         triton.next_power_of_2(s),
         last is not None,
+        smooth,
     )
     return out

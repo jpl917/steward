@@ -84,7 +84,42 @@ def check_cube():
             np.testing.assert_allclose(r.render()[32, 32], expected, atol=2)
 
 
+def check_highlights():
+    # A neutral highlight must remain visible on a black surface.
+    xml = """
+    <mujoco>
+      <visual><headlight active="0"/></visual>
+      <worldbody>
+        <camera name="cam" pos="0 0 2"/>
+        <light type="directional" dir="0 0 -1" diffuse="0 0 0" specular="1 1 1" castshadow="false"/>
+        {extra}
+        <geom type="box" size=".5 .5 .01" rgba="0 0 0 1"/>
+      </worldbody>
+    </mujoco>
+    """
+
+    def render(extra):
+        model = mj.MjModel.from_xml_string(xml.format(extra=extra))
+        d = mj.MjData(model)
+        mj.mj_forward(model, d)
+        with AscendRenderer(model, 64, 64) as r:
+            r.update_scene(d, camera="cam")
+            return r.render()
+
+    rgb = render("")
+    np.testing.assert_allclose(rgb[32, 32], 127, atol=2)
+    assert rgb[32, 32, 0] > rgb[32, 16, 0]
+
+    # The three-light rig interpolates four equal corner highlights across this face.
+    off = '<light type="directional" diffuse="0 0 0" specular="0 0 0" castshadow="{}"/>'
+    rgb = render(off.format("true") + off.format("false"))
+    cosine = 1.99 / np.sqrt(1.99**2 + 2 * 0.5**2)
+    expected = 127.5 * ((1 + cosine) / 2) ** 32
+    np.testing.assert_allclose(rgb[32, [16, 32]], expected, atol=2)
+
+
 def check():
+    check_highlights()
     check_worktop()
     check_cube()
     check_clipping()

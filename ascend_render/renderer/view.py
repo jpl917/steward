@@ -26,8 +26,16 @@ class View:
         self.lamp, share, gain, fills, suns, lights = lamp_cam(self.m, w.data, 256, authored=self.fusion)
         shadows = shadows and (lights is None or lights.key is not None)
         lookup = {} if self.fusion else None
+        # Multiple specular lobes alias easily. Keep detail recovery for a single light.
+        self.smooth = suns is not None or (lights is not None and len(lights.ids) > 1)
         self.robot, self.room, pages, room, arm, self.casters, fixed = build(
-            self.m, segmentation, self.fusion, lookup, shadows=shadows, authored=lights is not None
+            self.m,
+            segmentation,
+            self.fusion,
+            lookup,
+            shadows=shadows,
+            authored=lights is not None,
+            creases=self.fusion and (suns is not None or lights is not None),
         )
         # Flattened imports often retain textured meshes but no environment.
         unlit = not self.m.nlight and lights is None and self.skybox.faces is None
@@ -51,6 +59,7 @@ class View:
                 size * ss,
                 segmentation,
                 studio=self.mat.fills is not None,
+                suns=suns,
             )
             self.render = self.layers.main
             if self.render is self.layers.glass:
@@ -59,7 +68,10 @@ class View:
             self.robot = self.room = None
         else:
             self.render = Renderer(size * ss)
-        self.light = Renderer(256) if shadows else None
+        shadow_size = 384 if self.fusion and suns is not None else 256
+        if shadow_size != 256:
+            self.lamp[:, 12] *= shadow_size / 256
+        self.light = Renderer(shadow_size) if shadows else None
         self.mat.sky = unit((self.lamp[0, 3:6] * -0.84 - self.lamp[0, 9:12] * 0.54).view(1, 3, 1, 1))
         self.stream = torch.npu.current_stream()
         self.static = None
@@ -121,9 +133,11 @@ class View:
                 torch.zeros_like(ray), depth, [depth] if self.mat.indexed else [], self.device_inputs[1]
             )
             return self._resolve(rgb, depth, label, cam, ray)
-        shading_normal = None
+        shading_normal = highlights = None
         if self.fusion:
-            fg, room, local, shading_normal, reflectivity = self.render.draw(self.device_inputs[1], eye, ray)
+            fg, room, local, shading_normal, reflectivity, highlights = self.render.draw(
+                self.device_inputs[1], eye, ray
+            )
         else:
             n = len(cam)
             raw = self.render.draw(
@@ -140,7 +154,9 @@ class View:
             moving = self.light.draw(self.casters, casters, self.lamp, div=5)[0, ..., 3]
             shadow = torch.minimum(moving, shadow) if shadow is not None else moving
         poses = self.device_inputs[2 + int(bool(self.casters))] if self.moving_lights else None
-        rgb, depth, *label = self.mat.shade(fg, room, rays, self.lamp[0], shadow, shading_normal, poses)
+        rgb, depth, *label = self.mat.shade(
+            fg, room, rays, self.lamp[0], shadow, shading_normal, poses, highlights
+        )
         if self.fusion:
             rgb = self.layers.reflect(rgb, depth, self.device_inputs[1], eye, ray, reflectivity)
             # Temporal history follows the opaque surface, even behind moving glass.
@@ -148,7 +164,7 @@ class View:
                 rgb = (
                     self.history.resolve(rgb, depth, local, self.device_inputs[1], self.render.intrinsic)
                     if self.history
-                    else resolve(rgb)
+                    else resolve(rgb, smooth=self.smooth)
                 )
             rgb, depth, label = self.layers.overlay(rgb, depth, label, self.device_inputs[1])
         return self._resolve(rgb, depth, label, cam, ray)

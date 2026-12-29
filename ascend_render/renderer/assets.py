@@ -37,7 +37,7 @@ def task_labels(m):
     return labels
 
 
-def geometry(m, i):
+def geometry(m, i, *, creases=False):
     k = m.geom_dataid[i]
     if m.geom_type[i] == mj.mjtGeom.mjGEOM_BOX:
         mid = m.geom_matid[i]
@@ -72,6 +72,12 @@ def geometry(m, i):
         if m.mesh_texcoordadr[k] >= 0
         else np.zeros((*v.shape[:2], 2))
     )
+    # Match MuJoCo mesh creases where a smoothed corner diverges from its face.
+    if creases and m.mesh_texcoordadr[k] < 0:
+        a, b, c = v.transpose(1, 0, 2)
+        face = np.cross(b - a, c - a)
+        face /= np.maximum(np.linalg.norm(face, axis=1, keepdims=True), 1e-20)
+        n = np.where((n * face[:, None]).sum(2, keepdims=True) < 0.8, face[:, None], n)
     # Exact seam-aware deduplication. No vertex removal or simplification.
     q = np.concatenate([v, n, uv], axis=-1).reshape(-1, 8)
     uniq, idx = np.unique(q, axis=0, return_inverse=True)
@@ -241,7 +247,7 @@ def cube_uv(m, i, v, f):
     return vertex, indices.reshape(-1, 3), uv, face
 
 
-def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True, authored=False):
+def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True, authored=False, creases=False):
     from .strip import Scene
 
     empty = (0.6, 0.0, 0, 0, 0, 0, 0, -1, 0, 1)
@@ -250,7 +256,7 @@ def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True, authored
     pages, texmap = [], {}
     original = 0
     for i in visible(m):
-        g = geometry(m, i)
+        g = geometry(m, i, creases=creases)
         if g is None:
             g = primitive(m, i)
         elif m.geom_type[i] == mj.mjtGeom.mjGEOM_MESH:

@@ -175,7 +175,7 @@ class Materials:
         )
         return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy
 
-    def shade(self, fg, room, rays, cam, shadow, shading_normal=None, poses=None):
+    def shade(self, fg, room, rays, cam, shadow, shading_normal=None, poses=None, highlights=None):
         hit = fg[:, 3:] < room[:, 3:]
         z = torch.minimum(fg[:, 3:], room[:, 3:])
         P, V = points(rays, z)
@@ -198,7 +198,9 @@ class Materials:
             v = torch.where(top, -P[:, 0] * 0.014, room[:, 1])
             v = torch.where(wall, -P[:, 2] * 0.014, v)
             tex = self.sample(page, u, v).square()
-            base = torch.where(page[:, None] > 0, color * tex, color)
+            tex = torch.where(page[:, None] > 0, tex, 1.0)
+            if self.lights is None:
+                base = color * tex
 
         N = (
             normal(P, fg, room, V, slot)
@@ -219,7 +221,9 @@ class Materials:
                     z.numel(),
                     block,
                 )
-            rgb = self.lights(P, N, rays[1], base, info, mask, poses)
+            rgb = self.lights(P, N, rays, color, info, mask, poses)
+            if self.textured:
+                rgb = rgb * tex
             return (rgb, z[:, 0] * 0.01, info[:, 7]) if self.indexed else (rgb, z[:, 0] * 0.01)
         if self.suns is not None:
             # The MuJoCo headlight follows the optical axis, not each pixel ray.
@@ -246,6 +250,7 @@ class Materials:
             self.sky,
             self.fills,
             self.suns,
+            highlights,
             z.shape[-1] ** 2,
             z.numel(),
             self.shadow_share,
@@ -275,7 +280,8 @@ def directional_rig(m, d):
     ambient = m.light_ambient.sum(0) + head.ambient * bool(head.active)
     head_diffuse = head.diffuse * bool(head.active)
     lights = np.c_[d.light_xdir[order] * [1, -1, -1], m.light_diffuse[order]]
-    return vec(np.r_[ambient, head_diffuse, lights.ravel(), head.specular * bool(head.active)])
+    gloss = np.vstack((head.specular * bool(head.active), m.light_specular[order]))
+    return vec(np.r_[ambient, head_diffuse, lights.ravel(), gloss.ravel()])
 
 
 def lamp_cam(m, d, size, *, authored=False):
@@ -296,13 +302,14 @@ def lamp_cam(m, d, size, *, authored=False):
         suns = directional_rig(m, d)
         if authored and suns is None and (m.nlight or not default_head):
             lights = SceneLights(m, d)
+    distance_scale = 48 if suns is not None and authored else 6
     if lights is not None:
         idx = lights.key
         f = d.light_xdir[idx] * [-1, 1, 1] if idx is not None else np.array([0.0, 0.0, -1.0])
         types = m.light_type if hasattr(m, "light_type") else m.light_directional
         distant = idx is not None and types[idx] == int(mj.mjtLightType.mjLIGHT_DIRECTIONAL)
         if distant:
-            c = m.stat.center * [-100, 100, 100] - f * max(100, 65 * m.stat.extent) * 6
+            c = m.stat.center * [-100, 100, 100] - f * max(100, 65 * m.stat.extent) * distance_scale
         elif idx is not None:
             c = d.light_xpos[idx] * [-100, 100, 100]
         else:
@@ -352,7 +359,7 @@ def lamp_cam(m, d, size, *, authored=False):
         target = m.stat.center * [-100, 100, 100]
         idx = int(m.light_castshadow.argmax()) if suns is not None else 0
         f = d.light_xdir[idx] * [-1, 1, 1] if m.nlight else np.array([0.5, 0.4, -1.0])
-        c = target - f * max(100, 65 * m.stat.extent) * (6 if suns is not None else 1)
+        c = target - f * max(100, 65 * m.stat.extent) * (distance_scale if suns is not None else 1)
     f /= np.linalg.norm(f)
     up = [0, 0, 1] if abs(f[2]) < 0.99999 else [0, 1, 0]
     r = np.cross(up, f)
@@ -360,7 +367,7 @@ def lamp_cam(m, d, size, *, authored=False):
     # Narrow the distant key's field to the worktop plus a 10 cm margin.
     focal = size * np.linalg.norm(c - target) / width if fills is not None else size * 0.50
     if distant or suns is not None:
-        focal *= 6  # Keep coverage as the distant light approaches parallel projection.
+        focal *= distance_scale  # Keep coverage as the distant light approaches parallel projection.
     return vec(np.r_[c, r, np.cross(f, r), f, focal][None]), share, gain, fills, suns, lights
 
 
@@ -503,6 +510,7 @@ def _brdf(
     SKY,
     FILLS,
     SUNS,
+    HIGHLIGHTS,
     AREA: tl.constexpr,
     PIX: tl.constexpr,
     SHADOW_SHARE: tl.constexpr,
@@ -547,20 +555,36 @@ def _brdf(
     if SUNS is not None:
         # Only the casting light is shadowed. MJCF diffuse colors modulate sRGB.
         # MJCF's default specular strength and shininess for untextured geoms.
-        shine = nv * nv
-        for _ in tl.static_range(5):
-            shine = shine * shine
+        if HIGHLIGHTS is None:
+            shine = nv * nv
+            for _ in tl.static_range(5):
+                shine = shine * shine
+        else:
+            k = i + (tl.program_id(0) * B // AREA) * (3 * AREA)
+            shine = tl.load(HIGHLIGHTS + k)
         for ch in tl.static_range(3):
             source = j + ch * AREA
             light = tl.load(SUNS + ch) + tl.load(SUNS + 3 + ch) * nv
-            light += 0.5 * tl.load(SUNS + 24 + ch) * shine
+            spec = tl.load(SUNS + 24 + ch) * shine
             for off in tl.static_range(6, 24, 6):
                 cosine = (
                     nx * tl.load(SUNS + off) + ny * tl.load(SUNS + off + 1) + nz * tl.load(SUNS + off + 2)
                 )
                 weight = v if off == 6 else 1.0
                 light += weight * tl.maximum(cosine, 0.0) * tl.load(SUNS + off + 3 + ch)
-            mapped = tl.load(BASE + source) * light * light
+                if HIGHLIGHTS is not None:
+                    spec += (
+                        weight
+                        * tl.load(SUNS + 24 + (off // 6) * 3 + ch)
+                        * tl.load(HIGHLIGHTS + k + (off // 6) * AREA)
+                    )
+            base = tl.load(BASE + source)
+            if HIGHLIGHTS is None:
+                light += 0.5 * spec
+                mapped = base * light * light
+            else:
+                srgb = tl.sqrt(base) * light + 0.5 * tl.maximum(0.0, spec)
+                mapped = srgb * srgb
             tl.store(OUT + source, tl.minimum(1.0, mapped))
         return
     ao = tl.load(AO + i) if AO is not None else 1.0
