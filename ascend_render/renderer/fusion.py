@@ -62,7 +62,7 @@ class T2:
             else:
                 slot = c[0, 3]
                 values = np.column_stack((c[:, :2], n))
-                a = attributes(v, f, values, k, -slot if slot > 0 else c[0, 2])
+                a = attributes(v, f, values, k, -slot if slot > 0 else c[f[:, 0], 2])
                 a[:, 22] = (reflectivity or {}).get(id(part), 0.0)
                 attrs.append(a)
             vv, ix = np.unique(v, axis=0, return_inverse=True)

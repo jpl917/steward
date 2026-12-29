@@ -38,7 +38,55 @@ def check_clipping():
             np.testing.assert_allclose(depth[48, 64], distance, atol=1e-5)
 
 
+def check_worktop():
+    model = mj.MjModel.from_xml_string("""
+    <mujoco>
+      <worldbody>
+        <camera name="cam" pos="0 0 2"/>
+        <light name="ascend_key" pos="0 0 6" diffuse="1 .1 0" ambient=".1 .1 .1"/>
+        <light name="ascend_fill_left" pos="-1 0 1" diffuse=".5 0 0"/>
+        <light name="ascend_fill_right" pos="1 0 1" diffuse="0 0 0"/>
+        <geom name="ascend_worktop" type="box" size=".6 .35 .025" rgba=".8 .8 .8 1"/>
+      </worldbody>
+    </mujoco>
+    """)
+    d = mj.MjData(model)
+    mj.mj_forward(model, d)
+    with AscendRenderer(model, 64, 64) as r:
+        for channel in (0, 2):
+            r.update_scene(d, camera="cam")
+            rgb = r.render()[32, 32]
+            assert rgb[channel] > rgb[2 - channel] + 50
+            model.light_diffuse[:] = model.light_diffuse[:, ::-1].copy()
+
+
+def check_cube():
+    model = mj.MjModel.from_xml_string("""
+    <mujoco>
+      <visual><headlight ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/></visual>
+      <asset>
+        <texture name="cube" type="cube" builtin="flat" width="8" height="8"/>
+        <material name="paint" texture="cube"/>
+      </asset>
+      <worldbody>
+        <camera name="top" pos="0 0 2"/>
+        <camera name="side" pos="2 0 0" xyaxes="0 1 0 0 0 1"/>
+        <geom type="box" size=".4 .4 .4" material="paint"/>
+      </worldbody>
+    </mujoco>
+    """)
+    model.tex_data.reshape(6, -1, 3)[[0, 4]] = [[[220, 0, 0]], [[0, 220, 0]]]
+    d = mj.MjData(model)
+    mj.mj_forward(model, d)
+    with AscendRenderer(model, 64, 64) as r:
+        for camera, expected in (("top", [0, 220, 0]), ("side", [220, 0, 0])):
+            r.update_scene(d, camera=camera)
+            np.testing.assert_allclose(r.render()[32, 32], expected, atol=2)
+
+
 def check():
+    check_worktop()
+    check_cube()
     check_clipping()
     model = mj.MjModel.from_xml_string("""
     <mujoco>

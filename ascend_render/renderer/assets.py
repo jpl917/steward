@@ -199,6 +199,9 @@ def surface(m, i, mid, tid, page, ident, authored, robot):
     )
     stone = texture.startswith("counter/")
     tile = texture.startswith("wall_") and "backing" not in texture
+    if rough < 0 and shine != 0.5:
+        # T4 GGX conversion for an explicit non-default MuJoCo shininess.
+        rough = (2 / (2 + 128 * np.clip(shine, 0, 1))) ** 0.25
     if rough < 0:
         if robot:
             rough = 0.31 if rgb[0] > 0.75**2 else 0.43
@@ -213,6 +216,29 @@ def surface(m, i, mid, tid, page, ident, authored, robot):
     if robot:
         rgb *= 0.82
     return (rough, metal, 1 if stone else 2 if tile else 0, *rgb, page, ident, emission, 1)
+
+
+def cube_uv(m, i, v, f):
+    """T4 cube projection. Duplicate only vertices shared across cube faces."""
+    size = m.geom_size[i]
+    uniform = m.mat_texuniform[m.geom_matid[i]]
+    if m.geom_type[i] == mj.mjtGeom.mjGEOM_MESH:
+        d = v * size if uniform else v
+    else:
+        d = v if uniform else v / np.where(size > 0, size, size[0] or 1.0)
+    center = d[f].mean(1)
+    axis = np.abs(center).argmax(1)
+    face = 2 * axis + (center[np.arange(len(f)), axis] < 0)
+    keys, indices = np.unique(f * 6 + face[:, None], return_inverse=True)
+    vertex, face = np.divmod(keys, 6)
+    # OpenGL order +X, -X, +Y, -Y, +Z, -Z. Signed one-based coordinate axes.
+    coords = np.array([[-3, -2], [3, -2], [1, 3], [1, -3], [1, -2], [-1, -2]])[face]
+    uv = d[vertex[:, None], np.abs(coords) - 1] * np.sign(coords)
+    scale = np.maximum(np.abs(d[vertex, face // 2]), 1e-8)
+    # Inset half a texel to prevent bilinear wrap at the edge of a page.
+    edge = 0.5 / 1024
+    uv = (0.5 + 0.5 * uv / scale[:, None]).clip(edge, 1 - edge)
+    return vertex, indices.reshape(-1, 3), uv, face
 
 
 def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True, authored=False):
@@ -230,6 +256,12 @@ def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True, authored
         elif m.geom_type[i] == mj.mjtGeom.mjGEOM_MESH:
             original += int(m.mesh_facenum[m.geom_dataid[i]])
         v, n, uv, f = g
+        mid = m.geom_matid[i]
+        tid = texture_id(m, mid)
+        cube = tid >= 0 and m.tex_type[tid] == mj.mjtTexture.mjTEXTURE_CUBE
+        if cube:
+            vertex, f, uv, face = cube_uv(m, i, v, f)
+            v, n = v[vertex], n[vertex]
         rot = np.empty(9)
         mj.mju_quat2Mat(rot, m.geom_quat[i])
         rot = rot.reshape(3, 3)
@@ -237,24 +269,25 @@ def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True, authored
         v = (v @ rot.T + m.geom_pos[i]) * [-100, 100, 100]
         n = (n @ rot.T) * [-1, 1, 1]
         ident = body if indexed == "body" else i
-        mid = m.geom_matid[i]
-        tid = texture_id(m, mid)
         if tid >= 0 and tid not in texmap:
-            pages.append(pixels(m, tid))
-            texmap[tid] = len(pages)
+            image = pixels(m, tid)
+            count = 6 if cube and len(image) == 6 * image.shape[1] else 1
+            texmap[tid] = np.arange(count) + len(pages) + 1
+            pages.extend(np.split(image, count))
         is_arm = arm(m, i) and tid < 0
         slots = arm_slots if is_arm else room_slots
-        slots.append(surface(m, i, mid, tid, texmap.get(tid, 0), ident, authored, is_arm))
-        slot = len(slots) - 1
+        slot = len(slots)
+        for page in texmap.get(tid, (0,)):
+            slots.append(surface(m, i, mid, tid, page, ident, authored, is_arm))
         if is_arm:
             c = np.tile([0, 0, 0, slot], (len(v), 1))
             robot.append((body, v, n, c, f))
         else:
-            if m.geom_type[i] == mj.mjtGeom.mjGEOM_BOX and mid >= 0:
+            if not cube and m.geom_type[i] == mj.mjtGeom.mjGEOM_BOX and mid >= 0:
                 if authored:
                     uv[:, 1] = (0 if m.mat_texuniform[mid] else 1) - uv[:, 1]
                 uv = uv * m.mat_texrepeat[mid]
-            room = np.full(len(v), slot)
+            room = slot + face if cube and len(texmap[tid]) == 6 else np.full(len(v), slot)
             c = np.column_stack([uv, room, np.full(len(v), -1.0)])
             textured.append((body, v, n, c, f))
         if lookup is not None:

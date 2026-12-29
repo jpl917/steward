@@ -313,8 +313,8 @@ def lamp_cam(m, d, size, *, authored=False):
         fill = float(m.light_ambient[key].sum())
         gain = (direct + fill) / 3.0
         share = direct / max(direct + fill, 1e-8)
-        # Only explicitly paired, fixed fill lights and a horizontal, world-aligned
-        # worktop opt in. Pack two (xyz, gain) lights, top center and half-extents in cm.
+        # Fixed worktop rig: receiver center/half-size, two positions (cm), then
+        # linear RGB ambient, directional and two point-light intensities.
         named = {m.light(i).name: i for i in range(m.nlight) if m.light_active[i]}
         pair = [named.get("ascend_fill_" + s) for s in ("left", "right")]
         table = next((g for g in range(m.ngeom) if m.geom(g).name == "ascend_worktop"), None)
@@ -324,7 +324,14 @@ def lamp_cam(m, d, size, *, authored=False):
             width = 200 * max(m.geom_size[table, :2]) + 20
             pos = d.light_xpos[pair] * [-100, 100, 100]
             fills = vec(
-                np.r_[np.c_[pos, m.light_diffuse[pair].mean(1)].ravel(), target, 100 * m.geom_size[table, :2]]
+                np.r_[
+                    target,
+                    100 * m.geom_size[table, :2],
+                    pos.ravel(),
+                    m.light_ambient[key],
+                    m.light_diffuse[key],
+                    m.light_diffuse[pair].ravel(),
+                ]
             )
         c = d.light_xpos[key] * [-100, 100, 100]
         f = d.light_xdir[key] * [-1, 1, 1]
@@ -377,9 +384,9 @@ def _project_light(P, CAM, FILLS, IDX, DIST, FX, FY, S: tl.constexpr, AREA: tl.c
     index = iy * S + ix
     if FILLS is not None:
         # The second map contains visibility on the horizontal receiver, not depth.
-        table = tl.abs(tl.load(P + j + 2 * AREA) - tl.load(FILLS + 10)) < 0.025
-        table = table & (tl.abs(tl.load(P + j) - tl.load(FILLS + 8)) <= tl.load(FILLS + 11))
-        table = table & (tl.abs(tl.load(P + j + AREA) - tl.load(FILLS + 9)) <= tl.load(FILLS + 12))
+        table = tl.abs(tl.load(P + j + 2 * AREA) - tl.load(FILLS + 2)) < 0.025
+        table = table & (tl.abs(tl.load(P + j) - tl.load(FILLS + 0)) <= tl.load(FILLS + 3))
+        table = table & (tl.abs(tl.load(P + j + AREA) - tl.load(FILLS + 1)) <= tl.load(FILLS + 4))
         d = tl.where(table, 0.0, d)  # zero marks prefiltered visibility for the BRDF
         index = tl.where(table, index + S * S, index)
     tl.store(IDX + i, index)
@@ -417,7 +424,7 @@ def visibility(P, cam, z, fills):
     )
     # Fetch all nine depths together. Texel centers are at i + 0.5.
     if fills is not None:
-        z = torch.cat((z, worktop_visibility(cam, z, fills[10])), 0)
+        z = torch.cat((z, worktop_visibility(cam, z, fills[2])), 0)
     # The projection margin excludes taps across the seam between maps.
     pad = F.pad(z, (1, 1, 1, 1))
     pcf = torch.stack([pad[y : y + z.shape[0], x : x + s] for y in range(3) for x in range(3)], -1)
@@ -469,6 +476,16 @@ def _mask(N, CAM, VIS, DIST, FX, FY, OUT, AREA: tl.constexpr, PIX: tl.constexpr,
 
 
 @triton.jit
+def _point(pos, P, j, AREA: tl.constexpr, nx, ny, nz):
+    dx = tl.load(pos) - tl.load(P + j)
+    dy = tl.load(pos + 1) - tl.load(P + j + AREA)
+    dz = tl.load(pos + 2) - tl.load(P + j + 2 * AREA)
+    d2 = tl.maximum(100.0, dx * dx + dy * dy + dz * dz)
+    cosine = tl.maximum(0.0, nx * dx + ny * dy + nz * dz) / tl.sqrt(d2)
+    return cosine * (10000.0 / d2)  # inverse square in metres
+
+
+@triton.jit
 def _brdf(
     P,
     N,
@@ -513,20 +530,8 @@ def _brdf(
         y = -tl.load(CAM + 10)
         z = -tl.load(CAM + 11)
     if FILLS is not None:
-        bounce = tl.full(i.shape, 0.0, tl.float32)
-        for offset in tl.static_range(0, 8, 4):
-            dx = tl.load(FILLS + offset) - tl.load(P + j)
-            dy = tl.load(FILLS + offset + 1) - tl.load(P + j + AREA)
-            dz = tl.load(FILLS + offset + 2) - tl.load(P + j + 2 * AREA)
-            d2 = tl.maximum(100.0, dx * dx + dy * dy + dz * dz)
-            cos = tl.maximum(0.0, nx * dx + ny * dy + nz * dz) / tl.sqrt(d2)
-            bounce += tl.load(FILLS + offset + 3) * cos * (4300.0 / d2)
-        # White work surfaces return light to nearby upright faces.
-        edge_x = tl.load(FILLS + 11) - tl.abs(tl.load(P + j) - tl.load(FILLS + 8))
-        edge_y = tl.load(FILLS + 12) - tl.abs(tl.load(P + j + AREA) - tl.load(FILLS + 9))
-        cover = tl.minimum(1.0, tl.maximum(0.0, tl.minimum(edge_x, edge_y) / 8.0))
-        height = tl.abs(tl.load(P + j + 2 * AREA) - tl.load(FILLS + 10))
-        bounce += 0.20 * cover * (1.0 - tl.abs(nz)) * tl.maximum(0.0, 1.0 - height / 24.0)
+        left = _point(FILLS + 5, P, j, AREA, nx, ny, nz)
+        right = _point(FILLS + 8, P, j, AREA, nx, ny, nz)
     nv = tl.minimum(1.0, tl.maximum(0.01, nx * vx + ny * vy + nz * vz))
     nl = tl.minimum(1.0, tl.maximum(0.0, nx * x + ny * y + nz * z))
     vh = tl.sqrt(tl.maximum(0.00001, 0.5 + 0.5 * (vx * x + vy * y + vz * z)))
@@ -577,18 +582,21 @@ def _brdf(
         b = tl.load(BASE + j + ch * AREA)
         f0 = 0.042 + (b - 0.042) * m
         f = f0 + (1.0 - f0) * h * h * h * h * h
-        direct = ((1.0 - m) * (1.0 - f) * b + ggx * f) * nl * v
-        env = (f0 + (1.0 - f0) * grazing * grazing * grazing * grazing * grazing) * reflection
-        fill = b * (1.0 - m) * (0.232 + 0.14 * nv + 0.115 * tl.maximum(nz, 0.0))
         if FILLS is not None:
-            diffuse = b * (1.0 - m) * ((1.0 - SHADOW_SHARE) * LIGHT_GAIN + bounce)
-            key = ((1.0 - m) * b + 0.18 * ggx * f) * nl * v * SHADOW_SHARE * LIGHT_GAIN
-            light = ao * (diffuse + key + 0.22 * env)
-            light *= 1.035 if ch == 2 else 1.0
+            # As in T4 GGX, keep radiance per channel. RoboTwin supplies linear
+            # light intensities, without the pi scale of the MuJoCo GL adapter.
+            ambient = tl.load(FILLS + 11 + ch)
+            key = tl.load(FILLS + 14 + ch) * nl * v
+            fill = left * tl.load(FILLS + 17 + ch) + right * tl.load(FILLS + 20 + ch)
+            diffuse = b * (1.0 - m)
+            light = ao * (diffuse * ambient + (diffuse * (key + fill) + ggx * f * key) / 3.14159265)
             # Soft shoulder preserves detail on white plastic and the tabletop.
             excess = tl.maximum(light - 0.84, 0.0)
             mapped = tl.minimum(light, 0.84) + 0.16 * excess / (excess + 0.085)
         else:
+            direct = ((1.0 - m) * (1.0 - f) * b + ggx * f) * nl * v
+            env = (f0 + (1.0 - f0) * grazing * grazing * grazing * grazing * grazing) * reflection
+            fill = b * (1.0 - m) * (0.232 + 0.14 * nv + 0.115 * tl.maximum(nz, 0.0))
             light = ao * (cool * (fill + env) + 0.94 * warm * direct)
             if LIGHT_GAIN != 1.0:
                 light = light * LIGHT_GAIN

@@ -104,9 +104,7 @@ def robotwin(root, source, episode):
                 # Keep some diffuse return under the renderer's square transfer function.
                 if max(color[:3]) < 0.03:
                     color = [0.115, 0.116, 0.13] if max(color[:3]) else [0.045, 0.046, 0.06]
-                # Match the stored JPEG channel order for painted parts.
-                if max(color[:3]) - min(color[:3]) > 0.1:
-                    color = color[2::-1]
+                # DAE diffuse colors are RGB, independent of the demonstration JPEG decoder.
                 sub(asset, "mesh", name=name, file=name + ".obj", inertia="shell")
                 sub(
                     asset,
@@ -168,9 +166,9 @@ def robotwin(root, source, episode):
     # from the three wrist views during transport, in the tool frame (metres).
     rest = 0.74 + half
     for name, side, a, b, grip, color in [
-        ("red", "left", 376, 450, -0.002, [1, 0, 0]),
+        ("blue", "left", 376, 450, -0.002, [0, 0, 1]),
         ("green", "right", 222, 290, 0.001, [0, 1, 0]),
-        ("blue", "left", 60, 130, 0.008, [0, 0, 1]),
+        ("red", "left", 60, 130, 0.008, [1, 0, 0]),
     ]:
         obj = sub(w, "body", name=name)
         sub(obj, "freejoint")
